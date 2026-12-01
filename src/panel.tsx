@@ -35,6 +35,8 @@ import type {
   WidgetDraft
 } from './protocol'
 
+const DEFAULT_WORKSPACE_KEY = '__default__'
+
 const EMPTY_SNAPSHOT: AnnotatorSnapshot = {
   status: 'disconnected',
   vmServiceUrl: '',
@@ -51,6 +53,7 @@ const EMPTY_SNAPSHOT: AnnotatorSnapshot = {
   targets: [],
   devices: [],
   launchProfiles: [],
+  workspaceId: null,
   workspacePath: null
 }
 
@@ -62,40 +65,89 @@ const selectedDeviceAtom = atom('selectedDevice', '', { persist: 'workspace' })
 const selectedProfileAtom = atom('selectedProfile', '', { persist: 'workspace' })
 const busyAtom = atom(false)
 const feedbackNoticeAtom = atom<string | null>(null)
-// Local synchronous text buffers avoid IPC round-trip lag and out-of-order overwrites while typing.
-const draftFeedbackAtom = atom<string | null>(null)
-const annotationFeedbacksAtom = atom<Record<string, string>>({})
+// Local synchronous text buffers scoped per worktree avoid IPC lag and cross-worktree leaks.
+const draftFeedbackByWorkspaceAtom = atom<Record<string, string | null>>({})
+const annotationFeedbacksByWorkspaceAtom = atom<Record<string, Record<string, string>>>({})
 
 const FEEDBACK_SYNC_DEBOUNCE_MS = 250
-let draftFeedbackTimer: ReturnType<typeof setTimeout> | null = null
+const draftFeedbackTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const annotationFeedbackTimers = new Map<string, ReturnType<typeof setTimeout>>()
+let lastWorkspaceKey: string | null = null
 
-function clearDraftFeedbackTimer(): void {
-  if (draftFeedbackTimer) {
-    clearTimeout(draftFeedbackTimer)
-    draftFeedbackTimer = null
+function workspaceKeyOf(workspaceId: string | null): string {
+  return workspaceId ?? DEFAULT_WORKSPACE_KEY
+}
+
+function annotationTimerKey(wsKey: string, id: string): string {
+  return `${wsKey}:${id}`
+}
+
+function clearDraftFeedbackTimer(wsKey: string): void {
+  const timer = draftFeedbackTimers.get(wsKey)
+  if (timer) {
+    clearTimeout(timer)
+    draftFeedbackTimers.delete(wsKey)
   }
 }
 
-function clearAnnotationFeedbackTimer(id: string): void {
-  const timer = annotationFeedbackTimers.get(id)
+function clearAnnotationFeedbackTimer(wsKey: string, id: string): void {
+  const key = annotationTimerKey(wsKey, id)
+  const timer = annotationFeedbackTimers.get(key)
   if (timer) {
     clearTimeout(timer)
-    annotationFeedbackTimers.delete(id)
+    annotationFeedbackTimers.delete(key)
+  }
+}
+
+function clearWorkspaceFeedbackTimers(wsKey: string): void {
+  clearDraftFeedbackTimer(wsKey)
+  const prefix = `${wsKey}:`
+  for (const [key, timer] of annotationFeedbackTimers.entries()) {
+    if (key.startsWith(prefix)) {
+      clearTimeout(timer)
+      annotationFeedbackTimers.delete(key)
+    }
   }
 }
 
 function clearAllFeedbackTimers(): void {
-  clearDraftFeedbackTimer()
+  for (const timer of draftFeedbackTimers.values()) {
+    clearTimeout(timer)
+  }
+  draftFeedbackTimers.clear()
   for (const timer of annotationFeedbackTimers.values()) {
     clearTimeout(timer)
   }
   annotationFeedbackTimers.clear()
 }
 
-function currentDraftFeedback(): string {
-  const local = read(draftFeedbackAtom)
-  if (local !== null) return local
+function setDraftFeedbackFor(wsKey: string, value: string | null): void {
+  const current = read(draftFeedbackByWorkspaceAtom)
+  if (value === null) {
+    if (!(wsKey in current)) return
+    const next = { ...current }
+    delete next[wsKey]
+    set(draftFeedbackByWorkspaceAtom, next)
+    return
+  }
+  set(draftFeedbackByWorkspaceAtom, { ...current, [wsKey]: value })
+}
+
+function setAnnotationFeedbacksFor(wsKey: string, nextMap: Record<string, string>): void {
+  const current = read(annotationFeedbacksByWorkspaceAtom)
+  if (Object.keys(nextMap).length === 0) {
+    if (!(wsKey in current)) return
+    const next = { ...current }
+    delete next[wsKey]
+    set(annotationFeedbacksByWorkspaceAtom, next)
+    return
+  }
+  set(annotationFeedbacksByWorkspaceAtom, { ...current, [wsKey]: nextMap })
+}
+
+function currentDraftFeedback(wsKey: string): string {
+  const local = read(draftFeedbackByWorkspaceAtom)[wsKey]
+  if (local !== undefined && local !== null) return local
   return read(snapshotAtom).draft?.feedback ?? ''
 }
 
@@ -113,23 +165,37 @@ function syncSelectedDevice(devices: readonly FlutterDevice[], platform: DeviceP
 }
 
 function syncSelectedProfile(profiles: readonly LaunchProfile[]): void {
-  if (profiles.length === 0) return
   const current = read(selectedProfileAtom)
+  if (profiles.length === 0) {
+    if (current) set(selectedProfileAtom, '')
+    return
+  }
   if (!profiles.some((p) => p.id === current)) {
     set(selectedProfileAtom, profiles[0].id)
   }
 }
 
 function applySnapshot(next: AnnotatorSnapshot): void {
+  const wsKey = workspaceKeyOf(next.workspaceId)
+  const workspaceSwitched = lastWorkspaceKey !== null && lastWorkspaceKey !== wsKey
+  lastWorkspaceKey = wsKey
+
   set(snapshotAtom, next)
-  if (!next.draft) {
-    clearDraftFeedbackTimer()
-    if (read(draftFeedbackAtom) !== null) {
-      set(draftFeedbackAtom, null)
-    }
+
+  if (workspaceSwitched) {
+    set(feedbackNoticeAtom, null)
+    set(manualUrlAtom, next.vmServiceUrl)
+  } else if (next.vmServiceUrl && !read(manualUrlAtom)) {
+    set(manualUrlAtom, next.vmServiceUrl)
   }
-  const localFeedbacks = read(annotationFeedbacksAtom)
-  if (Object.keys(localFeedbacks).length > 0) {
+
+  if (!next.draft) {
+    clearDraftFeedbackTimer(wsKey)
+    setDraftFeedbackFor(wsKey, null)
+  }
+
+  const localFeedbacks = read(annotationFeedbacksByWorkspaceAtom)[wsKey]
+  if (localFeedbacks && Object.keys(localFeedbacks).length > 0) {
     const validIds = new Set(next.annotations.map((item) => item.id))
     let changed = false
     const pruned: Record<string, string> = {}
@@ -137,19 +203,19 @@ function applySnapshot(next: AnnotatorSnapshot): void {
       if (validIds.has(id)) {
         pruned[id] = text
       } else {
-        clearAnnotationFeedbackTimer(id)
+        clearAnnotationFeedbackTimer(wsKey, id)
         changed = true
       }
     }
     if (changed) {
-      set(annotationFeedbacksAtom, pruned)
+      setAnnotationFeedbacksFor(wsKey, pruned)
     }
   }
-  if (next.vmServiceUrl && !read(manualUrlAtom)) {
-    set(manualUrlAtom, next.vmServiceUrl)
-  }
+
   const currentTarget = read(selectedTargetAtom)
-  if (next.targets.length > 0 && !next.targets.some((t) => t.terminalId === currentTarget)) {
+  if (next.targets.length === 0) {
+    if (currentTarget) set(selectedTargetAtom, '')
+  } else if (!next.targets.some((t) => t.terminalId === currentTarget)) {
     set(selectedTargetAtom, next.targets[0].terminalId)
   }
   syncSelectedDevice(next.devices, read(selectedPlatformAtom))
@@ -238,14 +304,22 @@ async function captureCurrent(): Promise<void> {
 }
 
 function onDraftFeedbackInput(value: string): void {
-  set(draftFeedbackAtom, value)
-  clearDraftFeedbackTimer()
-  draftFeedbackTimer = setTimeout(() => {
-    draftFeedbackTimer = null
-    const latest = read(draftFeedbackAtom)
-    if (latest === null || !read(snapshotAtom).draft) return
-    void plugin.request('annotator.updateDraft', { feedback: latest }).catch(() => undefined)
+  const wsId = read(snapshotAtom).workspaceId
+  const wsKey = workspaceKeyOf(wsId)
+  setDraftFeedbackFor(wsKey, value)
+  clearDraftFeedbackTimer(wsKey)
+  const timer = setTimeout(() => {
+    draftFeedbackTimers.delete(wsKey)
+    const latest = read(draftFeedbackByWorkspaceAtom)[wsKey]
+    if (latest === undefined || latest === null) return
+    void plugin
+      .request('annotator.updateDraft', {
+        feedback: latest,
+        ...(wsId ? { workspaceId: wsId } : {})
+      })
+      .catch(() => undefined)
   }, FEEDBACK_SYNC_DEBOUNCE_MS)
+  draftFeedbackTimers.set(wsKey, timer)
 }
 
 async function updateDraft(patch: {
@@ -253,29 +327,38 @@ async function updateDraft(patch: {
   feedback?: string
   selectedCandidateIndex?: number
 }): Promise<void> {
-  clearDraftFeedbackTimer()
-  const feedback = patch.feedback !== undefined ? patch.feedback : currentDraftFeedback()
-  const next = await plugin.request('annotator.updateDraft', { ...patch, feedback })
+  const wsId = read(snapshotAtom).workspaceId
+  const wsKey = workspaceKeyOf(wsId)
+  clearDraftFeedbackTimer(wsKey)
+  const feedback = patch.feedback !== undefined ? patch.feedback : currentDraftFeedback(wsKey)
+  const next = await plugin.request('annotator.updateDraft', {
+    ...patch,
+    feedback,
+    ...(wsId ? { workspaceId: wsId } : {})
+  })
   applySnapshot(next)
 }
 
 async function commitDraft(): Promise<void> {
-  clearDraftFeedbackTimer()
-  const feedback = currentDraftFeedback()
+  const wsKey = workspaceKeyOf(read(snapshotAtom).workspaceId)
+  clearDraftFeedbackTimer(wsKey)
+  const feedback = currentDraftFeedback(wsKey)
   const next = await runAction(() => plugin.request('annotator.commitDraft', { feedback }))
   if (next) applySnapshot(next)
 }
 
 async function discardDraft(): Promise<void> {
-  clearDraftFeedbackTimer()
-  set(draftFeedbackAtom, null)
+  const wsKey = workspaceKeyOf(read(snapshotAtom).workspaceId)
+  clearDraftFeedbackTimer(wsKey)
+  setDraftFeedbackFor(wsKey, null)
   const next = await plugin.request('annotator.discardDraft')
   applySnapshot(next)
 }
 
 async function copyDraft(): Promise<void> {
-  clearDraftFeedbackTimer()
-  const feedback = currentDraftFeedback()
+  const wsKey = workspaceKeyOf(read(snapshotAtom).workspaceId)
+  clearDraftFeedbackTimer(wsKey)
+  const feedback = currentDraftFeedback(wsKey)
   const result = await runAction(() => plugin.request('annotator.copyDraft', { feedback }))
   if (result?.copied) {
     set(feedbackNoticeAtom, 'Annotation copied to clipboard (Cmd+V)')
@@ -288,8 +371,9 @@ async function sendDraft(): Promise<void> {
     await copyDraft()
     return
   }
-  clearDraftFeedbackTimer()
-  const feedback = currentDraftFeedback()
+  const wsKey = workspaceKeyOf(read(snapshotAtom).workspaceId)
+  clearDraftFeedbackTimer(wsKey)
+  const feedback = currentDraftFeedback(wsKey)
   const result = await runAction(() => plugin.request('annotator.sendDraft', { terminalId, feedback }))
   if (result) {
     applySnapshot(result.snapshot)
@@ -298,26 +382,44 @@ async function sendDraft(): Promise<void> {
 }
 
 function onAnnotationFeedbackInput(id: string, value: string): void {
-  set(annotationFeedbacksAtom, { ...read(annotationFeedbacksAtom), [id]: value })
-  clearAnnotationFeedbackTimer(id)
+  const wsId = read(snapshotAtom).workspaceId
+  const wsKey = workspaceKeyOf(wsId)
+  const currentForWs = read(annotationFeedbacksByWorkspaceAtom)[wsKey] ?? {}
+  setAnnotationFeedbacksFor(wsKey, { ...currentForWs, [id]: value })
+  clearAnnotationFeedbackTimer(wsKey, id)
+  const timerKey = annotationTimerKey(wsKey, id)
   const timer = setTimeout(() => {
-    annotationFeedbackTimers.delete(id)
-    const latest = read(annotationFeedbacksAtom)[id]
+    annotationFeedbackTimers.delete(timerKey)
+    const latest = read(annotationFeedbacksByWorkspaceAtom)[wsKey]?.[id]
     if (latest === undefined) return
-    void plugin.request('annotator.update', { id, feedback: latest }).catch(() => undefined)
+    void plugin
+      .request('annotator.update', {
+        id,
+        feedback: latest,
+        ...(wsId ? { workspaceId: wsId } : {})
+      })
+      .catch(() => undefined)
   }, FEEDBACK_SYNC_DEBOUNCE_MS)
-  annotationFeedbackTimers.set(id, timer)
+  annotationFeedbackTimers.set(timerKey, timer)
 }
 
 async function flushAnnotationFeedbacks(): Promise<void> {
-  const localFeedbacks = read(annotationFeedbacksAtom)
-  const annotations = read(snapshotAtom).annotations
+  const snapshot = read(snapshotAtom)
+  const wsId = snapshot.workspaceId
+  const wsKey = workspaceKeyOf(wsId)
+  const localFeedbacks = read(annotationFeedbacksByWorkspaceAtom)[wsKey] ?? {}
   const pending: Promise<unknown>[] = []
-  for (const item of annotations) {
-    clearAnnotationFeedbackTimer(item.id)
+  for (const item of snapshot.annotations) {
+    clearAnnotationFeedbackTimer(wsKey, item.id)
     const local = localFeedbacks[item.id]
     if (local !== undefined && local !== item.feedback) {
-      pending.push(plugin.request('annotator.update', { id: item.id, feedback: local }))
+      pending.push(
+        plugin.request('annotator.update', {
+          id: item.id,
+          feedback: local,
+          ...(wsId ? { workspaceId: wsId } : {})
+        })
+      )
     }
   }
   if (pending.length > 0) {
@@ -326,27 +428,32 @@ async function flushAnnotationFeedbacks(): Promise<void> {
 }
 
 async function updateAnnotation(id: string, patch: { intent?: AnnotationIntent; feedback?: string }): Promise<void> {
-  clearAnnotationFeedbackTimer(id)
-  const local = read(annotationFeedbacksAtom)[id]
+  const wsId = read(snapshotAtom).workspaceId
+  const wsKey = workspaceKeyOf(wsId)
+  clearAnnotationFeedbackTimer(wsKey, id)
+  const local = read(annotationFeedbacksByWorkspaceAtom)[wsKey]?.[id]
   const feedback = patch.feedback !== undefined ? patch.feedback : local
   const next = await plugin.request('annotator.update', {
     id,
     ...patch,
-    ...(feedback !== undefined ? { feedback } : {})
+    ...(feedback !== undefined ? { feedback } : {}),
+    ...(wsId ? { workspaceId: wsId } : {})
   })
   applySnapshot(next)
 }
 
 async function removeAnnotation(id: string): Promise<void> {
-  clearAnnotationFeedbackTimer(id)
+  const wsKey = workspaceKeyOf(read(snapshotAtom).workspaceId)
+  clearAnnotationFeedbackTimer(wsKey, id)
   const next = await plugin.request('annotator.remove', { id })
   applySnapshot(next)
 }
 
 async function clearAnnotations(): Promise<void> {
-  clearAllFeedbackTimers()
-  set(draftFeedbackAtom, null)
-  set(annotationFeedbacksAtom, {})
+  const wsKey = workspaceKeyOf(read(snapshotAtom).workspaceId)
+  clearWorkspaceFeedbackTimers(wsKey)
+  setDraftFeedbackFor(wsKey, null)
+  setAnnotationFeedbacksFor(wsKey, {})
   const next = await plugin.request('annotator.clear')
   applySnapshot(next)
 }
@@ -380,7 +487,13 @@ async function sendToAgent(): Promise<void> {
 }
 
 export function setup(ctx: PanelContext): void {
-  ctx.subscriptions.push({ dispose: () => clearAllFeedbackTimers() })
+  lastWorkspaceKey = null
+  ctx.subscriptions.push({
+    dispose: () => {
+      clearAllFeedbackTimers()
+      lastWorkspaceKey = null
+    }
+  })
   ctx.subscriptions.push(plugin.on('annotator.changed', applySnapshot))
   ctx.subscriptions.push(
     on('workspace.changed', () => {
@@ -805,8 +918,9 @@ export default function Panel() {
   const selectedProfile = read(selectedProfileAtom)
   const busy = read(busyAtom)
   const notice = read(feedbackNoticeAtom)
-  const draftFeedback = read(draftFeedbackAtom)
-  const annotationFeedbacks = read(annotationFeedbacksAtom)
+  const wsKey = workspaceKeyOf(snapshot.workspaceId)
+  const draftFeedback = read(draftFeedbackByWorkspaceAtom)[wsKey] ?? null
+  const annotationFeedbacks = read(annotationFeedbacksByWorkspaceAtom)[wsKey] ?? {}
   const effectiveAnnotations = snapshot.annotations.map((item) => {
     const local = annotationFeedbacks[item.id]
     return local !== undefined && local !== item.feedback ? { ...item, feedback: local } : item

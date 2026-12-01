@@ -344,3 +344,162 @@ test('worker launches flutter run with discovered launch profile and auto-connec
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
+
+test('worker maintains completely isolated context per worktree', async () => {
+  let activeWorkspaceId: 'ws-a' | 'ws-b' = 'ws-a'
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': () =>
+        activeWorkspaceId === 'ws-a'
+          ? {
+              workspaceId: 'ws-a',
+              branch: 'feature-a',
+              displayName: 'app-a',
+              terminals: [
+                { id: 'term-flutter-a', title: 'flutter run (iPhone A)' },
+                { id: 'term-agent-a', title: 'Claude A' }
+              ]
+            }
+          : {
+              workspaceId: 'ws-b',
+              branch: 'feature-b',
+              displayName: 'app-b',
+              terminals: [{ id: 'term-agent-b', title: 'Codex B' }]
+            },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'ws-a',
+            kind: 'worktree',
+            name: 'app-a',
+            path: '/repo-a',
+            branch: 'feature-a',
+            hostId: 'local'
+          },
+          {
+            id: 'ws-b',
+            kind: 'worktree',
+            name: 'app-b',
+            path: '/repo-b',
+            branch: 'feature-b',
+            hostId: 'local'
+          }
+        ],
+        truncated: false
+      },
+      'agents.list': (params?: { workspaceId?: string }) =>
+        params?.workspaceId === 'ws-b'
+          ? {
+              agents: [
+                {
+                  terminalId: 'term-agent-b',
+                  title: 'Codex B',
+                  agent: 'codex',
+                  state: 'waiting',
+                  stateStartedAt: 1
+                }
+              ]
+            }
+          : {
+              agents: [
+                {
+                  terminalId: 'term-agent-a',
+                  title: 'Claude A',
+                  agent: 'claude',
+                  state: 'waiting',
+                  stateStartedAt: 1
+                }
+              ]
+            },
+      'terminal.read': (params: { terminalId: string }) =>
+        params.terminalId === 'term-flutter-a'
+          ? {
+              lines: ['A Dart VM Service on iPhone A is available at: http://127.0.0.1:51001/a=/'],
+              truncated: false
+            }
+          : { lines: [], truncated: false },
+      'terminal.sendText': { accepted: true },
+      'statusBar.update': { ok: true }
+    }
+  })
+
+  const activator = createWorkerActivator({
+    createSocket: () => new StubVmSocket(),
+    fileExists: (p) => p === '/repo-a/.orca/flutter-annotator.json',
+    readFile: (p) =>
+      p === '/repo-a/.orca/flutter-annotator.json'
+        ? JSON.stringify({ profiles: [{ id: 'dev-a', name: 'Dev A', program: 'lib/main_a.dart' }] })
+        : '',
+    runCommand: async () => ({ stdout: '{"ok":true,"result":[]}', stderr: '' })
+  })
+
+  const worker = await mountWorker({ default: activator }, { host })
+
+  // Worktree A: discover, connect, capture draft, commit annotation, capture another draft.
+  const stateA1 = (await worker.request('annotator.discover')) as AnnotatorSnapshot
+  assert.equal(stateA1.workspaceId, 'ws-a')
+  assert.equal(stateA1.status, 'connected')
+  assert.equal(stateA1.vmServiceUrl, 'ws://127.0.0.1:51001/a=/ws')
+  assert.equal(stateA1.flutterTerminalId, 'term-flutter-a')
+  assert.equal(stateA1.launchProfiles[0]?.id, 'orca:dev-a')
+
+  await worker.request('annotator.captureCurrent')
+  await worker.request('annotator.commitDraft', { feedback: 'Fix padding in A' })
+  await worker.request('annotator.captureCurrent')
+  await worker.request('annotator.updateDraft', { feedback: 'Unsaved draft in A' })
+
+  // Switch to Worktree B: starts completely clean and disconnected.
+  activeWorkspaceId = 'ws-b'
+  const stateB = (await worker.request('annotator.state')) as AnnotatorSnapshot
+  assert.equal(stateB.workspaceId, 'ws-b')
+  assert.equal(stateB.workspacePath, '/repo-b')
+  assert.equal(stateB.status, 'disconnected')
+  assert.equal(stateB.vmServiceUrl, '')
+  assert.equal(stateB.flutterTerminalId, null)
+  assert.equal(stateB.draft, null)
+  assert.equal(stateB.annotations.length, 0)
+  assert.equal(stateB.launchProfiles[0]?.id, 'default')
+  assert.deepEqual(
+    stateB.targets.map((t) => t.terminalId),
+    ['term-agent-b']
+  )
+
+  // Connect Worktree B to its own VM Service and save its own annotation.
+  const stateBConnected = (await worker.request('annotator.connect', {
+    url: 'http://127.0.0.1:52002/b=/'
+  })) as AnnotatorSnapshot
+  assert.equal(stateBConnected.status, 'connected')
+  assert.equal(stateBConnected.vmServiceUrl, 'ws://127.0.0.1:52002/b=/ws')
+  await worker.request('annotator.captureCurrent')
+  await worker.request('annotator.commitDraft', { feedback: 'Fix color in B' })
+
+  // A late debounced draft edit explicitly tagged with ws-a updates ws-a without touching ws-b.
+  await worker.request('annotator.updateDraft', {
+    feedback: 'Updated late draft in A',
+    workspaceId: 'ws-a'
+  })
+  const stateBAfterLateEdit = (await worker.request('annotator.state')) as AnnotatorSnapshot
+  assert.equal(stateBAfterLateEdit.draft, null)
+  assert.equal(stateBAfterLateEdit.annotations.length, 1)
+  assert.equal(stateBAfterLateEdit.annotations[0].feedback, 'Fix color in B')
+
+  // Switch back to Worktree A: connection, draft, annotations, terminal, and profiles are intact.
+  activeWorkspaceId = 'ws-a'
+  const stateA2 = (await worker.request('annotator.state')) as AnnotatorSnapshot
+  assert.equal(stateA2.workspaceId, 'ws-a')
+  assert.equal(stateA2.status, 'connected')
+  assert.equal(stateA2.vmServiceUrl, 'ws://127.0.0.1:51001/a=/ws')
+  assert.equal(stateA2.flutterTerminalId, 'term-flutter-a')
+  assert.equal(stateA2.annotations.length, 1)
+  assert.equal(stateA2.annotations[0].feedback, 'Fix padding in A')
+  assert.equal(stateA2.draft?.feedback, 'Updated late draft in A')
+  assert.equal(stateA2.launchProfiles[0]?.id, 'orca:dev-a')
+  assert.deepEqual(
+    stateA2.targets.map((t) => t.terminalId),
+    ['term-agent-a', 'term-flutter-a']
+  )
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})

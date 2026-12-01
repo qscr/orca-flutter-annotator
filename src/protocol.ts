@@ -87,6 +87,7 @@ export interface AnnotatorSnapshot {
   targets: AgentTarget[]
   devices: FlutterDevice[]
   launchProfiles: LaunchProfile[]
+  workspaceId: string | null
   workspacePath: string | null
 }
 
@@ -110,7 +111,12 @@ declare module 'orca' {
     'annotator.setInspect': { input: { enabled: boolean }; output: AnnotatorSnapshot }
     'annotator.captureCurrent': { output: AnnotatorSnapshot }
     'annotator.updateDraft': {
-      input: { intent?: AnnotationIntent; feedback?: string; selectedCandidateIndex?: number }
+      input: {
+        intent?: AnnotationIntent
+        feedback?: string
+        selectedCandidateIndex?: number
+        workspaceId?: string
+      }
       output: AnnotatorSnapshot
     }
     'annotator.commitDraft': {
@@ -127,7 +133,7 @@ declare module 'orca' {
       output: { sent: boolean; markdown: string; snapshot: AnnotatorSnapshot }
     }
     'annotator.update': {
-      input: { id: string; intent?: AnnotationIntent; feedback?: string }
+      input: { id: string; intent?: AnnotationIntent; feedback?: string; workspaceId?: string }
       output: AnnotatorSnapshot
     }
     'annotator.remove': { input: { id: string }; output: AnnotatorSnapshot }

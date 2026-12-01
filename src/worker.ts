@@ -34,9 +34,10 @@ import {
   type WebSocketFactory
 } from './vm_service'
 
-const STORAGE_ANNOTATIONS = 'annotations'
-const STORAGE_VM_URL = 'vmServiceUrl'
 const STATUS_BAR_ID = 'flutter-annotator-status'
+const DEFAULT_WORKSPACE_KEY = '__default__'
+const LEGACY_STORAGE_ANNOTATIONS = 'annotations'
+const LEGACY_STORAGE_VM_URL = 'vmServiceUrl'
 
 export interface WorkerRuntimeOptions {
   createSocket?: WebSocketFactory
@@ -46,6 +47,30 @@ export interface WorkerRuntimeOptions {
   readFile?: (path: string) => string
   pollIntervalMs?: number
   maxPollAttempts?: number
+}
+
+interface WorkspaceSession {
+  key: string
+  workspaceId: string | null
+  workspacePath: string | null
+  projectPath: string | null
+  client: VmServiceInspectorClient
+  status: ConnectionStatus
+  vmServiceUrl: string
+  lastError: string | null
+  launching: boolean
+  launchMessage: string | null
+  launchLogs: string[]
+  activeDevice: FlutterDevice | null
+  flutterTerminalId: string | null
+  draft: WidgetDraft | null
+  annotations: WidgetAnnotation[]
+  targets: AgentTarget[]
+  launchProfiles: LaunchProfile[]
+  annotationSeq: number
+  launchSeq: number
+  pollTimer: ReturnType<typeof setTimeout> | null
+  initPromise: Promise<void> | null
 }
 
 function defaultCopyToClipboard(text: string): boolean {
@@ -121,8 +146,28 @@ function draftToAnnotation(draft: WidgetDraft, id: string): WidgetAnnotation {
   return item
 }
 
-let activeClient: VmServiceInspectorClient | null = null
-let activePollTimer: ReturnType<typeof setTimeout> | null = null
+function annotationsStorageKey(workspaceKey: string): string {
+  return workspaceKey === DEFAULT_WORKSPACE_KEY
+    ? LEGACY_STORAGE_ANNOTATIONS
+    : `ws:${workspaceKey}:annotations`
+}
+
+function vmUrlStorageKey(workspaceKey: string): string {
+  return workspaceKey === DEFAULT_WORKSPACE_KEY
+    ? LEGACY_STORAGE_VM_URL
+    : `ws:${workspaceKey}:vmServiceUrl`
+}
+
+let activeSessionsRegistry: Map<string, WorkspaceSession> | null = null
+
+function disposeSession(session: WorkspaceSession): void {
+  session.launchSeq++
+  if (session.pollTimer) {
+    clearTimeout(session.pollTimer)
+    session.pollTimer = null
+  }
+  session.client.disconnect(false)
+}
 
 export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
   const copyClipboard = options.copyToClipboard ?? defaultCopyToClipboard
@@ -131,118 +176,148 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
   const maxPollAttempts = options.maxPollAttempts ?? 120
 
   return function activate(orca: OrcaWorkerApi): void {
-    let status: ConnectionStatus = 'disconnected'
-    let vmServiceUrl = ''
-    let lastError: string | null = null
-    let launching = false
-    let launchMessage: string | null = null
-    let launchLogs: string[] = []
-    let activeDevice: FlutterDevice | null = null
-    let flutterTerminalId: string | null = null
-    let draft: WidgetDraft | null = null
-    let annotations: WidgetAnnotation[] = []
-    let targets: AgentTarget[] = []
+    const runtimeFileExists = options.fileExists
+    const runtimeReadFile = options.readFile
+    const sessions = new Map<string, WorkspaceSession>()
+    activeSessionsRegistry = sessions
+    let activeWorkspaceKey = DEFAULT_WORKSPACE_KEY
     let devices: FlutterDevice[] = []
-    let launchProfiles: LaunchProfile[] = [DEFAULT_LAUNCH_PROFILE]
     let devicesLoaded = false
-    let workspaceId: string | null = null
-    let workspacePath: string | null = null
-    let projectPath: string | null = null
-    let annotationSeq = 1
-    let launchSeq = 0
-    let initPromise: Promise<void> | null = null
 
-    function cancelLaunchPoll(): void {
-      launchSeq++
-      if (activePollTimer) {
-        clearTimeout(activePollTimer)
-        activePollTimer = null
+    function cancelLaunchPoll(session: WorkspaceSession): void {
+      session.launchSeq++
+      if (session.pollTimer) {
+        clearTimeout(session.pollTimer)
+        session.pollTimer = null
       }
     }
 
-    function ensureInitialized(): Promise<void> {
-      if (!initPromise) {
-        initPromise = (async () => {
+    function getOrCreateSession(workspaceKey: string, workspaceId: string | null): WorkspaceSession {
+      const existing = sessions.get(workspaceKey)
+      if (existing) {
+        if (workspaceId) existing.workspaceId = workspaceId
+        return existing
+      }
+
+      const session: WorkspaceSession = {
+        key: workspaceKey,
+        workspaceId,
+        workspacePath: null,
+        projectPath: null,
+        client: null as unknown as VmServiceInspectorClient,
+        status: 'disconnected',
+        vmServiceUrl: '',
+        lastError: null,
+        launching: false,
+        launchMessage: null,
+        launchLogs: [],
+        activeDevice: null,
+        flutterTerminalId: null,
+        draft: null,
+        annotations: [],
+        targets: [],
+        launchProfiles: [DEFAULT_LAUNCH_PROFILE],
+        annotationSeq: 1,
+        launchSeq: 0,
+        pollTimer: null,
+        initPromise: null
+      }
+
+      session.client = new VmServiceInspectorClient(
+        {
+          onWidgetSelected: (info) => {
+            setDraftFromWidget(session, info)
+          },
+          onInspectModeChanged: () => {
+            if (session.key === activeWorkspaceKey) {
+              void syncStatusBar(session)
+              postSnapshot(session)
+            }
+          },
+          onDisconnected: () => {
+            session.status = 'disconnected'
+            if (session.key === activeWorkspaceKey) {
+              void syncStatusBar(session)
+              postSnapshot(session)
+            }
+          }
+        },
+        options.createSocket
+      )
+
+      sessions.set(workspaceKey, session)
+      return session
+    }
+
+    function ensureSessionStorage(session: WorkspaceSession): Promise<void> {
+      if (!session.initPromise) {
+        session.initPromise = (async () => {
           const [storedAnnotations, storedUrl] = await Promise.all([
-            orca.storage.get(STORAGE_ANNOTATIONS).catch(() => null),
-            orca.storage.get(STORAGE_VM_URL).catch(() => null)
+            orca.storage.get(annotationsStorageKey(session.key)).catch(() => null),
+            orca.storage.get(vmUrlStorageKey(session.key)).catch(() => null)
           ])
-          annotations = parseStoredAnnotations(storedAnnotations)
+          session.annotations = parseStoredAnnotations(storedAnnotations)
           if (typeof storedUrl === 'string') {
-            vmServiceUrl = storedUrl
+            session.vmServiceUrl = storedUrl
           }
         })()
       }
-      return initPromise
+      return session.initPromise
     }
 
-    const client = new VmServiceInspectorClient(
-      {
-        onWidgetSelected: (info) => {
-          setDraftFromWidget(info)
-        },
-        onInspectModeChanged: () => {
-          void syncStatusBar()
-          postSnapshot()
-        },
-        onDisconnected: () => {
-          status = 'disconnected'
-          void syncStatusBar()
-          postSnapshot()
-        }
-      },
-      options.createSocket
-    )
-    activeClient = client
-
-    function buildSnapshot(): AnnotatorSnapshot {
+    function buildSnapshot(session: WorkspaceSession): AnnotatorSnapshot {
       return {
-        status,
-        vmServiceUrl: client.url ?? vmServiceUrl,
-        isolateName: client.currentIsolateName,
-        inspecting: client.isInspecting,
-        launching,
-        launchMessage,
-        launchLogs,
-        activeDevice,
-        flutterTerminalId,
-        lastError,
-        draft,
-        annotations,
-        targets,
+        status: session.status,
+        vmServiceUrl: session.client.url ?? session.vmServiceUrl,
+        isolateName: session.client.currentIsolateName,
+        inspecting: session.client.isInspecting,
+        launching: session.launching,
+        launchMessage: session.launchMessage,
+        launchLogs: session.launchLogs,
+        activeDevice: session.activeDevice,
+        flutterTerminalId: session.flutterTerminalId,
+        lastError: session.lastError,
+        draft: session.draft,
+        annotations: session.annotations,
+        targets: session.targets,
         devices,
-        launchProfiles,
-        workspacePath
+        launchProfiles: session.launchProfiles,
+        workspaceId: session.workspaceId,
+        workspacePath: session.workspacePath
       }
     }
 
-    function postSnapshot(): void {
-      orca.panels.post('annotator.changed', buildSnapshot())
+    function postSnapshot(session: WorkspaceSession): void {
+      if (session.key !== activeWorkspaceKey) return
+      orca.panels.post('annotator.changed', buildSnapshot(session))
     }
 
-    async function persistAnnotations(): Promise<void> {
-      await orca.storage.set(STORAGE_ANNOTATIONS, annotations as unknown as never).catch(() => undefined)
+    async function persistAnnotations(session: WorkspaceSession): Promise<void> {
+      await orca.storage
+        .set(annotationsStorageKey(session.key), session.annotations as unknown as never)
+        .catch(() => undefined)
     }
 
-    async function syncStatusBar(): Promise<void> {
-      const countSuffix = annotations.length > 0 ? ` (${annotations.length})` : ''
-      const text = launching
+    async function syncStatusBar(session: WorkspaceSession): Promise<void> {
+      if (session.key !== activeWorkspaceKey) return
+      const countSuffix = session.annotations.length > 0 ? ` (${session.annotations.length})` : ''
+      const text = session.launching
         ? 'Launching…'
-        : client.isInspecting
+        : session.client.isInspecting
           ? `Annotating${countSuffix}`
-          : status === 'connected'
+          : session.status === 'connected'
             ? `Flutter${countSuffix}`
-            : annotations.length > 0
-              ? `Flutter (${annotations.length})`
+            : session.annotations.length > 0
+              ? `Flutter (${session.annotations.length})`
               : 'Flutter'
-      const tone = launching
+      const tone = session.launching
         ? 'warning'
-        : client.isInspecting
+        : session.client.isInspecting
           ? 'accent'
-          : status === 'connected'
+          : session.status === 'connected'
             ? 'success'
             : 'neutral'
-      const tooltip = client.isInspecting
+      const tooltip = session.client.isInspecting
         ? 'Click to exit Flutter widget annotate mode'
         : 'Toggle Flutter widget annotate mode (Cmd+Option+A)'
 
@@ -262,9 +337,18 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
       devicesLoaded = true
     }
 
-    async function refreshWorkspaceInfo(): Promise<void> {
+    async function resolveActiveSession(options?: { refreshDetails?: boolean }): Promise<WorkspaceSession> {
       const context = await orca.host.call('workspace.readContext').catch(() => null)
-      workspaceId = context?.workspaceId ?? workspaceId
+      const workspaceId = context?.workspaceId ?? null
+      const workspaceKey = workspaceId ?? DEFAULT_WORKSPACE_KEY
+      activeWorkspaceKey = workspaceKey
+
+      const session = getOrCreateSession(workspaceKey, workspaceId)
+      await ensureSessionStorage(session)
+
+      if (options?.refreshDetails === false) {
+        return session
+      }
 
       if (workspaceId) {
         const [listed, projects] = await Promise.all([
@@ -272,31 +356,34 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
           orca.host.has('project.list') ? orca.host.call('project.list').catch(() => null) : Promise.resolve(null)
         ])
         const match = listed?.workspaces.find((ws) => ws.id === workspaceId)
-        workspacePath = match?.path ?? workspacePath
+        session.workspacePath = match?.path ?? session.workspacePath
         if (match?.projectId) {
           const project = projects?.projects.find((p) => p.id === match.projectId)
-          projectPath = project?.path ?? projectPath
+          session.projectPath = project?.path ?? session.projectPath
         }
       }
 
-      launchProfiles = discoverLaunchProfiles({
-        workspacePath,
-        projectPath,
-        fileExists: options.fileExists,
-        readFile: options.readFile
+      session.launchProfiles = discoverLaunchProfiles({
+        workspacePath: session.workspacePath,
+        projectPath: session.projectPath,
+        fileExists: runtimeFileExists,
+        readFile: runtimeReadFile
       })
 
-      const listedAgents = await orca.host.call('agents.list').catch(() => null)
+      const listedAgents = await orca.host
+        .call('agents.list', workspaceId ? { workspaceId } : undefined)
+        .catch(() => orca.host.call('agents.list').catch(() => null))
       const nextTargets: AgentTarget[] = []
       const seenTerminals = new Set<string>()
       const activeTerminalIds = new Set((context?.terminals ?? []).map((t) => t.id))
 
-      if (flutterTerminalId && !activeTerminalIds.has(flutterTerminalId)) {
-        flutterTerminalId = null
+      if (session.flutterTerminalId && !activeTerminalIds.has(session.flutterTerminalId)) {
+        session.flutterTerminalId = null
       }
 
       for (const agent of listedAgents?.agents ?? []) {
         if (!agent.terminalId || seenTerminals.has(agent.terminalId)) continue
+        if (activeTerminalIds.size > 0 && !activeTerminalIds.has(agent.terminalId)) continue
         seenTerminals.add(agent.terminalId)
         const title = agent.title?.trim() || agent.agent || 'Agent'
         nextTargets.push({
@@ -308,8 +395,8 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
       }
 
       for (const term of context?.terminals ?? []) {
-        if (!flutterTerminalId && term.title && /flutter run/i.test(term.title)) {
-          flutterTerminalId = term.id
+        if (!session.flutterTerminalId && term.title && /flutter run/i.test(term.title)) {
+          session.flutterTerminalId = term.id
         }
         if (seenTerminals.has(term.id)) continue
         seenTerminals.add(term.id)
@@ -321,12 +408,22 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
         })
       }
 
-      targets = nextTargets
+      session.targets = nextTargets
+      return session
     }
 
-    function setDraftFromWidget(info: SelectedWidgetInfo): void {
-      const prevIntent: AnnotationIntent = draft?.intent ?? 'change'
-      const prevFeedback = draft?.feedback ?? ''
+    async function resolveTargetSession(workspaceId?: string): Promise<WorkspaceSession> {
+      if (workspaceId) {
+        const session = getOrCreateSession(workspaceId, workspaceId)
+        await ensureSessionStorage(session)
+        return session
+      }
+      return resolveActiveSession({ refreshDetails: false })
+    }
+
+    function setDraftFromWidget(session: WorkspaceSession, info: SelectedWidgetInfo): void {
+      const prevIntent: AnnotationIntent = session.draft?.intent ?? 'change'
+      const prevFeedback = session.draft?.feedback ?? ''
       const nextDraft: WidgetDraft = {
         widgetName: info.widgetName,
         widgetPath: info.widgetPath,
@@ -338,47 +435,47 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
       if (info.runtimeType) nextDraft.runtimeType = info.runtimeType
       if (info.location) nextDraft.location = info.location
       if (info.textPreview) nextDraft.textPreview = info.textPreview
-      draft = nextDraft
-      lastError = null
-      postSnapshot()
+      session.draft = nextDraft
+      session.lastError = null
+      postSnapshot(session)
     }
 
-    async function connectToUrl(rawUrl: string): Promise<AnnotatorSnapshot> {
+    async function connectToUrl(session: WorkspaceSession, rawUrl: string): Promise<AnnotatorSnapshot> {
       const normalized = normalizeVmServiceUri(rawUrl)
       if (!normalized) {
-        status = 'error'
-        lastError = 'Enter a valid Dart VM Service URL (for example, http://127.0.0.1:54321/token=/)'
-        postSnapshot()
-        return buildSnapshot()
+        session.status = 'error'
+        session.lastError = 'Enter a valid Dart VM Service URL (for example, http://127.0.0.1:54321/token=/)'
+        postSnapshot(session)
+        return buildSnapshot(session)
       }
 
-      await refreshWorkspaceInfo()
-      status = 'connecting'
-      lastError = null
-      vmServiceUrl = normalized
-      postSnapshot()
+      session.status = 'connecting'
+      session.lastError = null
+      session.vmServiceUrl = normalized
+      postSnapshot(session)
 
       try {
-        await client.connect(normalized, { projectRoot: workspacePath })
-        status = 'connected'
-        lastError = null
-        launching = false
-        launchMessage = null
-        await orca.storage.set(STORAGE_VM_URL, normalized).catch(() => undefined)
+        await session.client.connect(normalized, { projectRoot: session.workspacePath })
+        session.status = 'connected'
+        session.lastError = null
+        session.launching = false
+        session.launchMessage = null
+        await orca.storage.set(vmUrlStorageKey(session.key), normalized).catch(() => undefined)
       } catch (error) {
-        status = 'error'
-        lastError = error instanceof Error ? error.message : String(error)
+        session.status = 'error'
+        session.lastError = error instanceof Error ? error.message : String(error)
       }
 
-      await syncStatusBar()
-      postSnapshot()
-      return buildSnapshot()
+      await syncStatusBar(session)
+      postSnapshot(session)
+      return buildSnapshot(session)
     }
 
-    async function discoverAndConnect(): Promise<AnnotatorSnapshot> {
-      await refreshWorkspaceInfo()
+    async function discoverAndConnect(session: WorkspaceSession): Promise<AnnotatorSnapshot> {
       const context = await orca.host.call('workspace.readContext').catch(() => null)
-      const listedAgents = await orca.host.call('agents.list').catch(() => null)
+      const listedAgents = await orca.host
+        .call('agents.list', session.workspaceId ? { workspaceId: session.workspaceId } : undefined)
+        .catch(() => orca.host.call('agents.list').catch(() => null))
       const agentTerminals = new Set(
         (listedAgents?.agents ?? []).map((agent) => agent.terminalId).filter((id): id is string => Boolean(id))
       )
@@ -400,35 +497,36 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
       }
 
       if (foundTerminalId) {
-        flutterTerminalId = foundTerminalId
+        session.flutterTerminalId = foundTerminalId
       }
 
       if (!foundUri) {
-        if (vmServiceUrl) {
-          return connectToUrl(vmServiceUrl)
+        if (session.vmServiceUrl) {
+          return connectToUrl(session, session.vmServiceUrl)
         }
-        status = 'disconnected'
-        lastError =
+        session.status = 'disconnected'
+        session.lastError =
           'No running `flutter run` found in worktree terminals. Click Launch above or paste a VM Service URL manually.'
-        await syncStatusBar()
-        postSnapshot()
-        return buildSnapshot()
+        await syncStatusBar(session)
+        postSnapshot(session)
+        return buildSnapshot(session)
       }
 
-      return connectToUrl(foundUri)
+      return connectToUrl(session, foundUri)
     }
 
     function pollTerminalForVmService(
+      session: WorkspaceSession,
       terminalId: string,
       launchedDevice: FlutterDevice,
       myLaunchSeq: number,
       attempt = 0
     ): void {
-      if (myLaunchSeq !== launchSeq) return
+      if (myLaunchSeq !== session.launchSeq) return
 
-      activePollTimer = setTimeout(() => {
-        activePollTimer = null
-        if (myLaunchSeq !== launchSeq) return
+      session.pollTimer = setTimeout(() => {
+        session.pollTimer = null
+        if (myLaunchSeq !== session.launchSeq) return
 
         void (async () => {
           const readResult = await orca.host
@@ -437,67 +535,67 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
           const text = readResult?.lines?.join('\n') ?? ''
           const cleanLines = stripAnsiLines(text, 14)
           if (cleanLines.length > 0) {
-            launchLogs = cleanLines
+            session.launchLogs = cleanLines
             const stage = detectLaunchStage(cleanLines)
             if (stage) {
-              launchMessage = stage
+              session.launchMessage = stage
             }
-            postSnapshot()
+            postSnapshot(session)
           }
 
           const uri = extractVmServiceUriFromTerminal(text)
           if (uri) {
-            launchMessage = 'Connecting to Dart VM Service…'
-            postSnapshot()
-            const connected = await connectToUrl(uri)
+            session.launchMessage = 'Connecting to Dart VM Service…'
+            postSnapshot(session)
+            const connected = await connectToUrl(session, uri)
             if (connected.status === 'connected') {
-              launching = false
-              launchMessage = null
-              await openOrcaEmulatorTab(launchedDevice, runCommand, workspacePath)
-              await syncStatusBar()
-              postSnapshot()
+              session.launching = false
+              session.launchMessage = null
+              await openOrcaEmulatorTab(launchedDevice, runCommand, session.workspacePath)
+              await syncStatusBar(session)
+              postSnapshot(session)
               return
             }
           }
 
           const failureLine = detectTerminalLaunchFailure(text)
           if (failureLine) {
-            launching = false
-            launchMessage = null
-            lastError = `flutter run failed: ${failureLine}`
-            await syncStatusBar()
-            postSnapshot()
+            session.launching = false
+            session.launchMessage = null
+            session.lastError = `flutter run failed: ${failureLine}`
+            await syncStatusBar(session)
+            postSnapshot(session)
             return
           }
 
           if (attempt + 1 >= maxPollAttempts) {
-            launching = false
-            launchMessage = null
-            lastError =
+            session.launching = false
+            session.launchMessage = null
+            session.lastError =
               'Timed out waiting for Dart VM Service in the `flutter run` terminal. Check the logs above and click Find flutter run.'
-            await syncStatusBar()
-            postSnapshot()
+            await syncStatusBar(session)
+            postSnapshot(session)
             return
           }
 
-          pollTerminalForVmService(terminalId, launchedDevice, myLaunchSeq, attempt + 1)
+          pollTerminalForVmService(session, terminalId, launchedDevice, myLaunchSeq, attempt + 1)
         })()
       }, pollIntervalMs)
     }
 
     async function launchApp(
+      session: WorkspaceSession,
       platform: DevicePlatform,
       deviceId?: string,
       profileId?: string
     ): Promise<AnnotatorSnapshot> {
-      cancelLaunchPoll()
-      const myLaunchSeq = launchSeq
-      await refreshWorkspaceInfo()
+      cancelLaunchPoll(session)
+      const myLaunchSeq = session.launchSeq
 
-      if (!workspaceId) {
-        lastError = 'Could not resolve the active Orca workspace'
-        postSnapshot()
-        return buildSnapshot()
+      if (!session.workspaceId) {
+        session.lastError = 'Could not resolve the active Orca workspace'
+        postSnapshot(session)
+        return buildSnapshot(session)
       }
 
       if (!devicesLoaded || devices.length === 0) {
@@ -506,252 +604,250 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
 
       const device = pickLaunchDevice(devices, platform, deviceId)
       if (!device) {
-        lastError =
+        session.lastError =
           platform === 'ios'
             ? 'No available iOS Simulator found'
             : 'No available Android Emulator or device found'
-        postSnapshot()
-        return buildSnapshot()
+        postSnapshot(session)
+        return buildSnapshot(session)
       }
 
       const selectedProfile =
-        (profileId ? launchProfiles.find((item) => item.id === profileId) : undefined) ??
-        launchProfiles[0] ??
+        (profileId ? session.launchProfiles.find((item) => item.id === profileId) : undefined) ??
+        session.launchProfiles[0] ??
         DEFAULT_LAUNCH_PROFILE
 
-      launching = true
-      lastError = null
-      launchLogs = []
-      activeDevice = device
-      launchMessage =
+      session.launching = true
+      session.lastError = null
+      session.launchLogs = []
+      session.activeDevice = device
+      session.launchMessage =
         device.state === 'booted' ? `Attaching ${device.name}…` : `Booting ${device.name}…`
-      await syncStatusBar()
-      postSnapshot()
+      await syncStatusBar(session)
+      postSnapshot(session)
 
       try {
-        const targetDeviceId = await prepareDeviceForLaunch(device, runCommand, workspacePath)
-        if (myLaunchSeq !== launchSeq) return buildSnapshot()
+        const targetDeviceId = await prepareDeviceForLaunch(device, runCommand, session.workspacePath)
+        if (myLaunchSeq !== session.launchSeq) return buildSnapshot(session)
 
         const resolvedDevice: FlutterDevice = {
           ...device,
           id: targetDeviceId,
           state: 'booted'
         }
-        activeDevice = resolvedDevice
+        session.activeDevice = resolvedDevice
 
         await refreshDevicesList()
-        launchMessage = `Starting flutter run on ${resolvedDevice.name}…`
-        postSnapshot()
+        session.launchMessage = `Starting flutter run on ${resolvedDevice.name}…`
+        postSnapshot(session)
 
         const command = buildFlutterRunCommand({
-          workspacePath,
-          projectPath,
+          workspacePath: session.workspacePath,
+          projectPath: session.projectPath,
           deviceId: targetDeviceId,
           profile: selectedProfile,
-          fileExists: options.fileExists,
-          readFile: options.readFile
+          fileExists: runtimeFileExists,
+          readFile: runtimeReadFile
         })
 
-        client.disconnect(false)
-        status = 'disconnected'
+        session.client.disconnect(false)
+        session.status = 'disconnected'
 
         const created = await orca.host.call('terminal.create', {
-          workspaceId,
+          workspaceId: session.workspaceId,
           title: `flutter run (${resolvedDevice.name})`,
           command
         })
 
-        flutterTerminalId = created.terminalId
-        launchLogs = [`$ ${command}`]
-        launchMessage = `Building and launching on ${resolvedDevice.name}…`
-        await syncStatusBar()
-        postSnapshot()
+        session.flutterTerminalId = created.terminalId
+        session.launchLogs = [`$ ${command}`]
+        session.launchMessage = `Building and launching on ${resolvedDevice.name}…`
+        await syncStatusBar(session)
+        postSnapshot(session)
 
-        pollTerminalForVmService(created.terminalId, resolvedDevice, myLaunchSeq, 0)
+        pollTerminalForVmService(session, created.terminalId, resolvedDevice, myLaunchSeq, 0)
       } catch (error) {
-        launching = false
-        launchMessage = null
-        lastError = error instanceof Error ? error.message : String(error)
-        await syncStatusBar()
-        postSnapshot()
+        session.launching = false
+        session.launchMessage = null
+        session.lastError = error instanceof Error ? error.message : String(error)
+        await syncStatusBar(session)
+        postSnapshot(session)
       }
 
-      return buildSnapshot()
+      return buildSnapshot(session)
     }
 
-    async function setInspectMode(enabled: boolean): Promise<AnnotatorSnapshot> {
-      if (!client.isConnected) {
+    async function setInspectMode(session: WorkspaceSession, enabled: boolean): Promise<AnnotatorSnapshot> {
+      if (!session.client.isConnected) {
         if (!enabled) {
-          return buildSnapshot()
+          return buildSnapshot(session)
         }
-        const connected = await discoverAndConnect()
+        const connected = await discoverAndConnect(session)
         if (connected.status !== 'connected') {
           return connected
         }
       }
 
       try {
-        await client.setInspectMode(enabled)
-        lastError = null
+        await session.client.setInspectMode(enabled)
+        session.lastError = null
       } catch (error) {
-        lastError = error instanceof Error ? error.message : String(error)
+        session.lastError = error instanceof Error ? error.message : String(error)
       }
-      await syncStatusBar()
-      postSnapshot()
-      return buildSnapshot()
+      await syncStatusBar(session)
+      postSnapshot(session)
+      return buildSnapshot(session)
     }
 
     orca.panels.handle('annotator.state', async () => {
-      await ensureInitialized()
-      await refreshWorkspaceInfo()
+      const session = await resolveActiveSession()
       if (!devicesLoaded) {
-        void refreshDevicesList().then(() => postSnapshot())
+        void refreshDevicesList().then(() => {
+          const current = sessions.get(activeWorkspaceKey)
+          if (current) postSnapshot(current)
+        })
       }
-      void syncStatusBar()
-      return buildSnapshot()
+      void syncStatusBar(session)
+      return buildSnapshot(session)
     })
 
     orca.panels.handle('annotator.refreshDevices', async () => {
-      await ensureInitialized()
-      await refreshWorkspaceInfo()
+      const session = await resolveActiveSession()
       await refreshDevicesList()
-      postSnapshot()
-      return buildSnapshot()
+      postSnapshot(session)
+      return buildSnapshot(session)
     })
 
     orca.panels.handle('annotator.launch', async ({ platform, deviceId, profileId }) => {
-      await ensureInitialized()
-      return launchApp(platform, deviceId, profileId)
+      const session = await resolveActiveSession()
+      return launchApp(session, platform, deviceId, profileId)
     })
 
     orca.panels.handle('annotator.flutterControl', async ({ action }) => {
-      await ensureInitialized()
-      await refreshWorkspaceInfo()
-      if (!flutterTerminalId) {
-        lastError = '`flutter run` terminal was not found'
-        postSnapshot()
-        return buildSnapshot()
+      const session = await resolveActiveSession()
+      if (!session.flutterTerminalId) {
+        session.lastError = '`flutter run` terminal was not found'
+        postSnapshot(session)
+        return buildSnapshot(session)
       }
       const key = action === 'reload' ? 'r' : action === 'restart' ? 'R' : 'q'
       await orca.host
-        .call('terminal.sendText', { terminalId: flutterTerminalId, text: key, enter: false })
+        .call('terminal.sendText', { terminalId: session.flutterTerminalId, text: key, enter: false })
         .catch(() => undefined)
       if (action === 'stop') {
-        cancelLaunchPoll()
-        launching = false
-        launchMessage = null
-        client.disconnect(false)
-        status = 'disconnected'
-        flutterTerminalId = null
-        await syncStatusBar()
+        cancelLaunchPoll(session)
+        session.launching = false
+        session.launchMessage = null
+        session.client.disconnect(false)
+        session.status = 'disconnected'
+        session.flutterTerminalId = null
+        await syncStatusBar(session)
       }
-      postSnapshot()
-      return buildSnapshot()
+      postSnapshot(session)
+      return buildSnapshot(session)
     })
 
     orca.panels.handle('annotator.openDeviceWindow', async () => {
-      await ensureInitialized()
-      await refreshWorkspaceInfo()
+      const session = await resolveActiveSession()
       if (!devicesLoaded) {
         await refreshDevicesList()
       }
-      const target = activeDevice ?? devices.find((d) => d.state === 'booted') ?? devices[0] ?? null
+      const target = session.activeDevice ?? devices.find((d) => d.state === 'booted') ?? devices[0] ?? null
       if (!target) {
         return { opened: false }
       }
-      const opened = await openOrcaEmulatorTab(target, runCommand, workspacePath)
+      const opened = await openOrcaEmulatorTab(target, runCommand, session.workspacePath)
       return { opened }
     })
 
     orca.panels.handle('annotator.refreshLogs', async () => {
-      await ensureInitialized()
-      await refreshWorkspaceInfo()
-      if (flutterTerminalId) {
+      const session = await resolveActiveSession()
+      if (session.flutterTerminalId) {
         const readResult = await orca.host
-          .call('terminal.read', { terminalId: flutterTerminalId, maxLines: 120 })
+          .call('terminal.read', { terminalId: session.flutterTerminalId, maxLines: 120 })
           .catch(() => null)
         if (readResult?.lines?.length) {
-          launchLogs = stripAnsiLines(readResult.lines.join('\n'), 14)
+          session.launchLogs = stripAnsiLines(readResult.lines.join('\n'), 14)
         }
       }
-      postSnapshot()
-      return buildSnapshot()
+      postSnapshot(session)
+      return buildSnapshot(session)
     })
 
     orca.panels.handle('annotator.discover', async () => {
-      await ensureInitialized()
-      return discoverAndConnect()
+      const session = await resolveActiveSession()
+      return discoverAndConnect(session)
     })
 
     orca.panels.handle('annotator.connect', async ({ url }) => {
-      await ensureInitialized()
-      return connectToUrl(url)
+      const session = await resolveActiveSession()
+      return connectToUrl(session, url)
     })
 
     orca.panels.handle('annotator.disconnect', async () => {
-      await ensureInitialized()
-      cancelLaunchPoll()
-      launching = false
-      launchMessage = null
-      client.disconnect(false)
-      status = 'disconnected'
-      lastError = null
-      await syncStatusBar()
-      postSnapshot()
-      return buildSnapshot()
+      const session = await resolveActiveSession({ refreshDetails: false })
+      cancelLaunchPoll(session)
+      session.launching = false
+      session.launchMessage = null
+      session.client.disconnect(false)
+      session.status = 'disconnected'
+      session.lastError = null
+      await syncStatusBar(session)
+      postSnapshot(session)
+      return buildSnapshot(session)
     })
 
     orca.panels.handle('annotator.setInspect', async ({ enabled }) => {
-      await ensureInitialized()
-      return setInspectMode(enabled)
+      const session = await resolveActiveSession()
+      return setInspectMode(session, enabled)
     })
 
     orca.panels.handle('annotator.captureCurrent', async () => {
-      await ensureInitialized()
-      if (!client.isConnected) {
-        lastError = 'Connect to Flutter VM Service first'
-        postSnapshot()
-        return buildSnapshot()
+      const session = await resolveActiveSession({ refreshDetails: false })
+      if (!session.client.isConnected) {
+        session.lastError = 'Connect to Flutter VM Service first'
+        postSnapshot(session)
+        return buildSnapshot(session)
       }
       try {
-        const info = await client.fetchSelectedWidget()
+        const info = await session.client.fetchSelectedWidget()
         if (!info) {
-          lastError = 'No widget is currently selected in Flutter Inspector'
-          postSnapshot()
+          session.lastError = 'No widget is currently selected in Flutter Inspector'
+          postSnapshot(session)
         } else {
-          setDraftFromWidget(info)
+          setDraftFromWidget(session, info)
         }
       } catch (error) {
-        lastError = error instanceof Error ? error.message : String(error)
-        postSnapshot()
+        session.lastError = error instanceof Error ? error.message : String(error)
+        postSnapshot(session)
       }
-      return buildSnapshot()
+      return buildSnapshot(session)
     })
 
-    orca.panels.handle('annotator.updateDraft', async ({ intent, feedback, selectedCandidateIndex }) => {
-      await ensureInitialized()
-      if (!draft) {
-        return buildSnapshot()
+    orca.panels.handle('annotator.updateDraft', async ({ intent, feedback, selectedCandidateIndex, workspaceId }) => {
+      const session = await resolveTargetSession(workspaceId)
+      if (!session.draft) {
+        return buildSnapshot(session)
       }
       const feedbackOnly = intent === undefined && selectedCandidateIndex === undefined && feedback !== undefined
       const next: WidgetDraft = {
-        widgetName: draft.widgetName,
-        widgetPath: draft.widgetPath,
-        candidates: draft.candidates,
-        selectedCandidateIndex: draft.selectedCandidateIndex,
-        intent: intent ?? draft.intent,
-        feedback: feedback !== undefined ? feedback : draft.feedback
+        widgetName: session.draft.widgetName,
+        widgetPath: session.draft.widgetPath,
+        candidates: session.draft.candidates,
+        selectedCandidateIndex: session.draft.selectedCandidateIndex,
+        intent: intent ?? session.draft.intent,
+        feedback: feedback !== undefined ? feedback : session.draft.feedback
       }
-      if (draft.runtimeType) next.runtimeType = draft.runtimeType
-      if (draft.location) next.location = draft.location
-      if (draft.textPreview) next.textPreview = draft.textPreview
+      if (session.draft.runtimeType) next.runtimeType = session.draft.runtimeType
+      if (session.draft.location) next.location = session.draft.location
+      if (session.draft.textPreview) next.textPreview = session.draft.textPreview
 
       if (
         typeof selectedCandidateIndex === 'number' &&
         selectedCandidateIndex >= 0 &&
-        selectedCandidateIndex < draft.candidates.length
+        selectedCandidateIndex < session.draft.candidates.length
       ) {
-        const chosen = draft.candidates[selectedCandidateIndex]
+        const chosen = session.draft.candidates[selectedCandidateIndex]
         next.selectedCandidateIndex = selectedCandidateIndex
         next.widgetName = chosen.widgetName
         next.widgetPath = chosen.widgetPath
@@ -763,81 +859,87 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
         }
       }
 
-      draft = next
+      session.draft = next
       if (!feedbackOnly) {
-        postSnapshot()
+        postSnapshot(session)
       }
-      return buildSnapshot()
+      return buildSnapshot(session)
     })
 
     orca.panels.handle('annotator.commitDraft', async (input) => {
-      await ensureInitialized()
-      if (!draft) {
-        return buildSnapshot()
+      const session = await resolveActiveSession({ refreshDetails: false })
+      if (!session.draft) {
+        return buildSnapshot(session)
       }
       const finalized: WidgetDraft = {
-        ...draft,
-        intent: input?.intent ?? draft.intent,
-        feedback: input?.feedback !== undefined ? input.feedback : draft.feedback
+        ...session.draft,
+        intent: input?.intent ?? session.draft.intent,
+        feedback: input?.feedback !== undefined ? input.feedback : session.draft.feedback
       }
-      const id = `ann_${Date.now()}_${annotationSeq++}`
-      annotations = [...annotations, draftToAnnotation(finalized, id)]
-      draft = null
-      await persistAnnotations()
-      await syncStatusBar()
-      postSnapshot()
-      return buildSnapshot()
+      const id = `ann_${Date.now()}_${session.annotationSeq++}`
+      session.annotations = [...session.annotations, draftToAnnotation(finalized, id)]
+      session.draft = null
+      await persistAnnotations(session)
+      await syncStatusBar(session)
+      postSnapshot(session)
+      return buildSnapshot(session)
     })
 
     orca.panels.handle('annotator.discardDraft', async () => {
-      await ensureInitialized()
-      draft = null
-      postSnapshot()
-      return buildSnapshot()
+      const session = await resolveActiveSession({ refreshDetails: false })
+      session.draft = null
+      postSnapshot(session)
+      return buildSnapshot(session)
     })
 
     orca.panels.handle('annotator.copyDraft', async (input) => {
-      await ensureInitialized()
-      if (!draft) {
+      const session = await resolveActiveSession({ refreshDetails: false })
+      if (!session.draft) {
         return { markdown: '', copied: false }
       }
       const finalized: WidgetDraft = {
-        ...draft,
-        intent: input?.intent ?? draft.intent,
-        feedback: input?.feedback !== undefined ? input.feedback : draft.feedback
+        ...session.draft,
+        intent: input?.intent ?? session.draft.intent,
+        feedback: input?.feedback !== undefined ? input.feedback : session.draft.feedback
       }
-      const markdown = formatFlutterFeedbackMarkdown([draftToAnnotation(finalized, 'draft')], workspacePath)
+      const markdown = formatFlutterFeedbackMarkdown(
+        [draftToAnnotation(finalized, 'draft')],
+        session.workspacePath
+      )
       const copied = markdown.length > 0 ? copyClipboard(markdown) : false
       return { markdown, copied }
     })
 
     orca.panels.handle('annotator.sendDraft', async ({ terminalId, intent, feedback }) => {
-      await ensureInitialized()
-      if (!draft) {
-        return { sent: false, markdown: '', snapshot: buildSnapshot() }
+      const session = await resolveActiveSession({ refreshDetails: false })
+      if (!session.draft) {
+        return { sent: false, markdown: '', snapshot: buildSnapshot(session) }
       }
       const finalized: WidgetDraft = {
-        ...draft,
-        intent: intent ?? draft.intent,
-        feedback: feedback !== undefined ? feedback : draft.feedback
+        ...session.draft,
+        intent: intent ?? session.draft.intent,
+        feedback: feedback !== undefined ? feedback : session.draft.feedback
       }
-      const markdown = formatFlutterFeedbackMarkdown([draftToAnnotation(finalized, 'draft')], workspacePath)
+      const markdown = formatFlutterFeedbackMarkdown(
+        [draftToAnnotation(finalized, 'draft')],
+        session.workspacePath
+      )
       const result = await orca.host.call('terminal.sendText', {
         terminalId,
         text: markdown,
         enter: true
       })
       if (result.accepted) {
-        draft = null
-        postSnapshot()
+        session.draft = null
+        postSnapshot(session)
       }
-      return { sent: result.accepted, markdown, snapshot: buildSnapshot() }
+      return { sent: result.accepted, markdown, snapshot: buildSnapshot(session) }
     })
 
-    orca.panels.handle('annotator.update', async ({ id, intent, feedback }) => {
-      await ensureInitialized()
+    orca.panels.handle('annotator.update', async ({ id, intent, feedback, workspaceId }) => {
+      const session = await resolveTargetSession(workspaceId)
       const feedbackOnly = intent === undefined && feedback !== undefined
-      annotations = annotations.map((item) =>
+      session.annotations = session.annotations.map((item) =>
         item.id === id
           ? {
               ...item,
@@ -846,44 +948,44 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
             }
           : item
       )
-      await persistAnnotations()
+      await persistAnnotations(session)
       if (!feedbackOnly) {
-        postSnapshot()
+        postSnapshot(session)
       }
-      return buildSnapshot()
+      return buildSnapshot(session)
     })
 
     orca.panels.handle('annotator.remove', async ({ id }) => {
-      await ensureInitialized()
-      annotations = annotations.filter((item) => item.id !== id)
-      await persistAnnotations()
-      await syncStatusBar()
-      postSnapshot()
-      return buildSnapshot()
+      const session = await resolveActiveSession({ refreshDetails: false })
+      session.annotations = session.annotations.filter((item) => item.id !== id)
+      await persistAnnotations(session)
+      await syncStatusBar(session)
+      postSnapshot(session)
+      return buildSnapshot(session)
     })
 
     orca.panels.handle('annotator.clear', async () => {
-      await ensureInitialized()
-      annotations = []
-      draft = null
-      await persistAnnotations()
-      await syncStatusBar()
-      postSnapshot()
-      return buildSnapshot()
+      const session = await resolveActiveSession({ refreshDetails: false })
+      session.annotations = []
+      session.draft = null
+      await persistAnnotations(session)
+      await syncStatusBar(session)
+      postSnapshot(session)
+      return buildSnapshot(session)
     })
 
     orca.panels.handle('annotator.copyMarkdown', async () => {
-      await ensureInitialized()
-      const markdown = formatFlutterFeedbackMarkdown(annotations, workspacePath)
+      const session = await resolveActiveSession({ refreshDetails: false })
+      const markdown = formatFlutterFeedbackMarkdown(session.annotations, session.workspacePath)
       const copied = markdown.length > 0 ? copyClipboard(markdown) : false
       return { markdown, copied }
     })
 
     orca.panels.handle('annotator.sendToAgent', async ({ terminalId, clearAfterSend }) => {
-      await ensureInitialized()
-      const markdown = formatFlutterFeedbackMarkdown(annotations, workspacePath)
+      const session = await resolveActiveSession({ refreshDetails: false })
+      const markdown = formatFlutterFeedbackMarkdown(session.annotations, session.workspacePath)
       if (!markdown) {
-        return { sent: false, markdown: '', snapshot: buildSnapshot() }
+        return { sent: false, markdown: '', snapshot: buildSnapshot(session) }
       }
       const result = await orca.host.call('terminal.sendText', {
         terminalId,
@@ -891,33 +993,33 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
         enter: true
       })
       if (result.accepted && clearAfterSend !== false) {
-        annotations = []
-        await persistAnnotations()
-        if (client.isConnected && client.isInspecting) {
-          await client.setInspectMode(false).catch(() => undefined)
+        session.annotations = []
+        await persistAnnotations(session)
+        if (session.client.isConnected && session.client.isInspecting) {
+          await session.client.setInspectMode(false).catch(() => undefined)
         }
-        await syncStatusBar()
-        postSnapshot()
+        await syncStatusBar(session)
+        postSnapshot(session)
       }
-      return { sent: result.accepted, markdown, snapshot: buildSnapshot() }
+      return { sent: result.accepted, markdown, snapshot: buildSnapshot(session) }
     })
 
     orca.commands.register('flutter-annotator.toggleInspect', async () => {
-      await ensureInitialized()
-      const next = !client.isInspecting
-      const snap = await setInspectMode(next)
+      const session = await resolveActiveSession()
+      const next = !session.client.isInspecting
+      const snap = await setInspectMode(session, next)
       return snap.inspecting ? 'Flutter widget annotate mode enabled' : 'Flutter widget annotate mode disabled'
     })
 
     orca.commands.register('flutter-annotator.discover', async () => {
-      await ensureInitialized()
-      const snap = await discoverAndConnect()
+      const session = await resolveActiveSession()
+      const snap = await discoverAndConnect(session)
       return snap.status === 'connected'
         ? `Connected to ${snap.vmServiceUrl}`
         : snap.lastError ?? 'Failed to connect to Flutter VM Service'
     })
 
-    void ensureInitialized()
+    void resolveActiveSession().then((session) => syncStatusBar(session)).catch(() => undefined)
   }
 }
 
@@ -925,10 +1027,11 @@ const activate = createWorkerActivator()
 export default activate
 
 export function deactivate(): void {
-  if (activePollTimer) {
-    clearTimeout(activePollTimer)
-    activePollTimer = null
+  if (activeSessionsRegistry) {
+    for (const session of activeSessionsRegistry.values()) {
+      disposeSession(session)
+    }
+    activeSessionsRegistry.clear()
+    activeSessionsRegistry = null
   }
-  activeClient?.disconnect(false)
-  activeClient = null
 }
