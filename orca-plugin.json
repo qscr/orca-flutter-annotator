@@ -1,0 +1,69 @@
+{
+  "manifestVersion": 2,
+  "id": "flutter-annotator",
+  "name": "Flutter Annotator",
+  "version": "0.1.0",
+  "description": "Annotate Flutter widgets directly from iOS Simulator or Android Emulator via Dart VM Service and send structured feedback to your agent.",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "flutter-annotator",
+        "title": "Flutter Annotator",
+        "icon": "layers",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "flutter-annotator.toggleInspect",
+        "title": "Toggle Flutter Widget Annotate Mode",
+        "when": "workspace"
+      },
+      {
+        "id": "flutter-annotator.discover",
+        "title": "Connect to Running Flutter VM Service",
+        "when": "workspace"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "flutter-annotator-status",
+        "icon": "layers",
+        "text": "Flutter",
+        "tooltip": "Toggle Flutter Widget Annotate Mode",
+        "command": "flutter-annotator.toggleInspect"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "flutter-annotator.toggleInspect",
+        "key": "Mod+Alt+A",
+        "when": "workspace"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "terminal:read"
+    },
+    {
+      "kind": "terminal:send"
+    },
+    {
+      "kind": "agent:read"
+    }
+  ]
+}

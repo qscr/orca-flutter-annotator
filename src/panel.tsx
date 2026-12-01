@@ -1,0 +1,999 @@
+import {
+  atom,
+  Badge,
+  Button,
+  Card,
+  Code,
+  Collapsible,
+  EmptyState,
+  Heading,
+  IconButton,
+  Input,
+  on,
+  plugin,
+  RadioGroup,
+  read,
+  Row,
+  Select,
+  Separator,
+  set,
+  Spinner,
+  Stack,
+  Text,
+  Textarea,
+  type PanelContext
+} from 'orca'
+import { formatFlutterFeedbackMarkdown, shortenFilePath } from './markdown'
+import type {
+  AnnotationIntent,
+  AnnotatorSnapshot,
+  DevicePlatform,
+  FlutterDevice,
+  LaunchProfile,
+  ParentWidgetCandidate,
+  WidgetAnnotation,
+  WidgetDraft
+} from './protocol'
+
+const EMPTY_SNAPSHOT: AnnotatorSnapshot = {
+  status: 'disconnected',
+  vmServiceUrl: '',
+  isolateName: null,
+  inspecting: false,
+  launching: false,
+  launchMessage: null,
+  launchLogs: [],
+  activeDevice: null,
+  flutterTerminalId: null,
+  lastError: null,
+  draft: null,
+  annotations: [],
+  targets: [],
+  devices: [],
+  launchProfiles: [],
+  workspacePath: null
+}
+
+const snapshotAtom = atom<AnnotatorSnapshot>(EMPTY_SNAPSHOT)
+const manualUrlAtom = atom('manualVmUrl', '', { persist: 'workspace' })
+const selectedTargetAtom = atom('selectedTarget', '', { persist: 'workspace' })
+const selectedPlatformAtom = atom<DevicePlatform>('selectedPlatform', 'ios', { persist: 'workspace' })
+const selectedDeviceAtom = atom('selectedDevice', '', { persist: 'workspace' })
+const selectedProfileAtom = atom('selectedProfile', '', { persist: 'workspace' })
+const busyAtom = atom(false)
+const feedbackNoticeAtom = atom<string | null>(null)
+// Local synchronous text buffers avoid IPC round-trip lag and out-of-order overwrites while typing.
+const draftFeedbackAtom = atom<string | null>(null)
+const annotationFeedbacksAtom = atom<Record<string, string>>({})
+
+const FEEDBACK_SYNC_DEBOUNCE_MS = 250
+let draftFeedbackTimer: ReturnType<typeof setTimeout> | null = null
+const annotationFeedbackTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+function clearDraftFeedbackTimer(): void {
+  if (draftFeedbackTimer) {
+    clearTimeout(draftFeedbackTimer)
+    draftFeedbackTimer = null
+  }
+}
+
+function clearAnnotationFeedbackTimer(id: string): void {
+  const timer = annotationFeedbackTimers.get(id)
+  if (timer) {
+    clearTimeout(timer)
+    annotationFeedbackTimers.delete(id)
+  }
+}
+
+function clearAllFeedbackTimers(): void {
+  clearDraftFeedbackTimer()
+  for (const timer of annotationFeedbackTimers.values()) {
+    clearTimeout(timer)
+  }
+  annotationFeedbackTimers.clear()
+}
+
+function currentDraftFeedback(): string {
+  const local = read(draftFeedbackAtom)
+  if (local !== null) return local
+  return read(snapshotAtom).draft?.feedback ?? ''
+}
+
+function syncSelectedDevice(devices: readonly FlutterDevice[], platform: DevicePlatform): void {
+  const ofPlatform = devices.filter((d) => d.platform === platform)
+  const current = read(selectedDeviceAtom)
+  if (ofPlatform.length === 0) {
+    if (current) set(selectedDeviceAtom, '')
+    return
+  }
+  if (!ofPlatform.some((d) => d.id === current)) {
+    const preferred = ofPlatform.find((d) => d.state === 'booted') ?? ofPlatform[0]
+    set(selectedDeviceAtom, preferred.id)
+  }
+}
+
+function syncSelectedProfile(profiles: readonly LaunchProfile[]): void {
+  if (profiles.length === 0) return
+  const current = read(selectedProfileAtom)
+  if (!profiles.some((p) => p.id === current)) {
+    set(selectedProfileAtom, profiles[0].id)
+  }
+}
+
+function applySnapshot(next: AnnotatorSnapshot): void {
+  set(snapshotAtom, next)
+  if (!next.draft) {
+    clearDraftFeedbackTimer()
+    if (read(draftFeedbackAtom) !== null) {
+      set(draftFeedbackAtom, null)
+    }
+  }
+  const localFeedbacks = read(annotationFeedbacksAtom)
+  if (Object.keys(localFeedbacks).length > 0) {
+    const validIds = new Set(next.annotations.map((item) => item.id))
+    let changed = false
+    const pruned: Record<string, string> = {}
+    for (const [id, text] of Object.entries(localFeedbacks)) {
+      if (validIds.has(id)) {
+        pruned[id] = text
+      } else {
+        clearAnnotationFeedbackTimer(id)
+        changed = true
+      }
+    }
+    if (changed) {
+      set(annotationFeedbacksAtom, pruned)
+    }
+  }
+  if (next.vmServiceUrl && !read(manualUrlAtom)) {
+    set(manualUrlAtom, next.vmServiceUrl)
+  }
+  const currentTarget = read(selectedTargetAtom)
+  if (next.targets.length > 0 && !next.targets.some((t) => t.terminalId === currentTarget)) {
+    set(selectedTargetAtom, next.targets[0].terminalId)
+  }
+  syncSelectedDevice(next.devices, read(selectedPlatformAtom))
+  syncSelectedProfile(next.launchProfiles)
+}
+
+async function runAction<T>(fn: () => Promise<T>): Promise<T | null> {
+  set(busyAtom, true)
+  set(feedbackNoticeAtom, null)
+  try {
+    return await fn()
+  } catch (error) {
+    set(feedbackNoticeAtom, error instanceof Error ? error.message : String(error))
+    return null
+  } finally {
+    set(busyAtom, false)
+  }
+}
+
+async function refreshDevices(): Promise<void> {
+  const next = await runAction(() => plugin.request('annotator.refreshDevices'))
+  if (next) applySnapshot(next)
+}
+
+async function launchApp(): Promise<void> {
+  const platform = read(selectedPlatformAtom)
+  const deviceId = read(selectedDeviceAtom) || undefined
+  const profileId = read(selectedProfileAtom) || undefined
+  const next = await runAction(() =>
+    plugin.request('annotator.launch', {
+      platform,
+      ...(deviceId ? { deviceId } : {}),
+      ...(profileId ? { profileId } : {})
+    })
+  )
+  if (next) applySnapshot(next)
+}
+
+async function flutterControl(action: 'reload' | 'restart' | 'stop'): Promise<void> {
+  const next = await runAction(() => plugin.request('annotator.flutterControl', { action }))
+  if (next) {
+    applySnapshot(next)
+    if (action === 'reload') set(feedbackNoticeAtom, 'Hot Reload triggered')
+    if (action === 'restart') set(feedbackNoticeAtom, 'Hot Restart triggered')
+  }
+}
+
+async function openDeviceWindow(): Promise<void> {
+  const result = await runAction(() => plugin.request('annotator.openDeviceWindow'))
+  if (!result?.opened) {
+    set(feedbackNoticeAtom, 'Could not open the emulator tab — make sure a device is running')
+  }
+}
+
+async function refreshLogs(): Promise<void> {
+  const next = await runAction(() => plugin.request('annotator.refreshLogs'))
+  if (next) applySnapshot(next)
+}
+
+async function discover(): Promise<void> {
+  const next = await runAction(() => plugin.request('annotator.discover'))
+  if (next) applySnapshot(next)
+}
+
+async function connectManual(): Promise<void> {
+  const url = read(manualUrlAtom).trim()
+  if (!url) return
+  const next = await runAction(() => plugin.request('annotator.connect', { url }))
+  if (next) applySnapshot(next)
+}
+
+async function disconnect(): Promise<void> {
+  const next = await runAction(() => plugin.request('annotator.disconnect'))
+  if (next) applySnapshot(next)
+}
+
+async function toggleInspect(): Promise<void> {
+  const enabled = !read(snapshotAtom).inspecting
+  const next = await runAction(() => plugin.request('annotator.setInspect', { enabled }))
+  if (next) applySnapshot(next)
+}
+
+async function captureCurrent(): Promise<void> {
+  const next = await runAction(() => plugin.request('annotator.captureCurrent'))
+  if (next) applySnapshot(next)
+}
+
+function onDraftFeedbackInput(value: string): void {
+  set(draftFeedbackAtom, value)
+  clearDraftFeedbackTimer()
+  draftFeedbackTimer = setTimeout(() => {
+    draftFeedbackTimer = null
+    const latest = read(draftFeedbackAtom)
+    if (latest === null || !read(snapshotAtom).draft) return
+    void plugin.request('annotator.updateDraft', { feedback: latest }).catch(() => undefined)
+  }, FEEDBACK_SYNC_DEBOUNCE_MS)
+}
+
+async function updateDraft(patch: {
+  intent?: AnnotationIntent
+  feedback?: string
+  selectedCandidateIndex?: number
+}): Promise<void> {
+  clearDraftFeedbackTimer()
+  const feedback = patch.feedback !== undefined ? patch.feedback : currentDraftFeedback()
+  const next = await plugin.request('annotator.updateDraft', { ...patch, feedback })
+  applySnapshot(next)
+}
+
+async function commitDraft(): Promise<void> {
+  clearDraftFeedbackTimer()
+  const feedback = currentDraftFeedback()
+  const next = await runAction(() => plugin.request('annotator.commitDraft', { feedback }))
+  if (next) applySnapshot(next)
+}
+
+async function discardDraft(): Promise<void> {
+  clearDraftFeedbackTimer()
+  set(draftFeedbackAtom, null)
+  const next = await plugin.request('annotator.discardDraft')
+  applySnapshot(next)
+}
+
+async function copyDraft(): Promise<void> {
+  clearDraftFeedbackTimer()
+  const feedback = currentDraftFeedback()
+  const result = await runAction(() => plugin.request('annotator.copyDraft', { feedback }))
+  if (result?.copied) {
+    set(feedbackNoticeAtom, 'Annotation copied to clipboard (Cmd+V)')
+  }
+}
+
+async function sendDraft(): Promise<void> {
+  const terminalId = read(selectedTargetAtom)
+  if (!terminalId) {
+    await copyDraft()
+    return
+  }
+  clearDraftFeedbackTimer()
+  const feedback = currentDraftFeedback()
+  const result = await runAction(() => plugin.request('annotator.sendDraft', { terminalId, feedback }))
+  if (result) {
+    applySnapshot(result.snapshot)
+    set(feedbackNoticeAtom, result.sent ? 'Annotation sent to agent' : 'Terminal did not accept input')
+  }
+}
+
+function onAnnotationFeedbackInput(id: string, value: string): void {
+  set(annotationFeedbacksAtom, { ...read(annotationFeedbacksAtom), [id]: value })
+  clearAnnotationFeedbackTimer(id)
+  const timer = setTimeout(() => {
+    annotationFeedbackTimers.delete(id)
+    const latest = read(annotationFeedbacksAtom)[id]
+    if (latest === undefined) return
+    void plugin.request('annotator.update', { id, feedback: latest }).catch(() => undefined)
+  }, FEEDBACK_SYNC_DEBOUNCE_MS)
+  annotationFeedbackTimers.set(id, timer)
+}
+
+async function flushAnnotationFeedbacks(): Promise<void> {
+  const localFeedbacks = read(annotationFeedbacksAtom)
+  const annotations = read(snapshotAtom).annotations
+  const pending: Promise<unknown>[] = []
+  for (const item of annotations) {
+    clearAnnotationFeedbackTimer(item.id)
+    const local = localFeedbacks[item.id]
+    if (local !== undefined && local !== item.feedback) {
+      pending.push(plugin.request('annotator.update', { id: item.id, feedback: local }))
+    }
+  }
+  if (pending.length > 0) {
+    await Promise.all(pending)
+  }
+}
+
+async function updateAnnotation(id: string, patch: { intent?: AnnotationIntent; feedback?: string }): Promise<void> {
+  clearAnnotationFeedbackTimer(id)
+  const local = read(annotationFeedbacksAtom)[id]
+  const feedback = patch.feedback !== undefined ? patch.feedback : local
+  const next = await plugin.request('annotator.update', {
+    id,
+    ...patch,
+    ...(feedback !== undefined ? { feedback } : {})
+  })
+  applySnapshot(next)
+}
+
+async function removeAnnotation(id: string): Promise<void> {
+  clearAnnotationFeedbackTimer(id)
+  const next = await plugin.request('annotator.remove', { id })
+  applySnapshot(next)
+}
+
+async function clearAnnotations(): Promise<void> {
+  clearAllFeedbackTimers()
+  set(draftFeedbackAtom, null)
+  set(annotationFeedbacksAtom, {})
+  const next = await plugin.request('annotator.clear')
+  applySnapshot(next)
+}
+
+async function copyMarkdown(): Promise<void> {
+  const result = await runAction(async () => {
+    await flushAnnotationFeedbacks()
+    return plugin.request('annotator.copyMarkdown')
+  })
+  if (result?.copied) {
+    set(feedbackNoticeAtom, 'Markdown copied to clipboard — paste it into agent chat (Cmd+V)')
+  } else if (result?.markdown) {
+    set(feedbackNoticeAtom, 'Could not copy automatically — expand the Markdown preview below')
+  }
+}
+
+async function sendToAgent(): Promise<void> {
+  const terminalId = read(selectedTargetAtom)
+  if (!terminalId) {
+    set(feedbackNoticeAtom, 'Select an agent terminal or click Copy Markdown for a chat tab')
+    return
+  }
+  const result = await runAction(async () => {
+    await flushAnnotationFeedbacks()
+    return plugin.request('annotator.sendToAgent', { terminalId, clearAfterSend: true })
+  })
+  if (result) {
+    applySnapshot(result.snapshot)
+    set(feedbackNoticeAtom, result.sent ? 'Feedback sent to agent' : 'Terminal did not accept input')
+  }
+}
+
+export function setup(ctx: PanelContext): void {
+  ctx.subscriptions.push({ dispose: () => clearAllFeedbackTimers() })
+  ctx.subscriptions.push(plugin.on('annotator.changed', applySnapshot))
+  ctx.subscriptions.push(
+    on('workspace.changed', () => {
+      void plugin.request('annotator.state').then(applySnapshot).catch(() => undefined)
+    })
+  )
+  ctx.subscriptions.push(
+    on('agent.status.changed', () => {
+      void plugin.request('annotator.state').then(applySnapshot).catch(() => undefined)
+    })
+  )
+  void plugin.request('annotator.state').then(applySnapshot).catch(() => undefined)
+}
+
+function statusBadge(snapshot: AnnotatorSnapshot) {
+  if (snapshot.launching) {
+    return <Badge tone="warning">Launching…</Badge>
+  }
+  if (snapshot.inspecting) {
+    return <Badge tone="accent">Inspecting</Badge>
+  }
+  switch (snapshot.status) {
+    case 'connected':
+      return <Badge tone="success">Connected</Badge>
+    case 'connecting':
+      return <Badge tone="warning">Connecting…</Badge>
+    case 'error':
+      return <Badge tone="danger">Error</Badge>
+    default:
+      return <Badge tone="neutral">Disconnected</Badge>
+  }
+}
+
+function formatCandidateOption(
+  candidate: ParentWidgetCandidate,
+  index: number,
+  workspacePath: string | null
+): string {
+  const prefix = index === 0 ? '' : '↑ '.repeat(Math.min(index, 3))
+  if (!candidate.location) {
+    return `${prefix}${candidate.widgetName}`
+  }
+  const shortFile = shortenFilePath(candidate.location.file, workspacePath)
+  const fileName = shortFile.split('/').pop() ?? shortFile
+  return `${prefix}${candidate.widgetName} (${fileName}:${candidate.location.line})`
+}
+
+function LaunchSection(props: {
+  snapshot: AnnotatorSnapshot
+  platform: DevicePlatform
+  selectedDevice: string
+  selectedProfile: string
+  busy: boolean
+}) {
+  const { snapshot, platform, selectedDevice, selectedProfile, busy } = props
+  const platformDevices = snapshot.devices.filter((d) => d.platform === platform)
+  const isBusy = busy || snapshot.launching
+  const profiles = snapshot.launchProfiles
+
+  const content = (
+    <Stack gap="sm">
+      <Row justify="between" align="center">
+        <RadioGroup
+          label="Platform"
+          labelHidden
+          orientation="horizontal"
+          value={platform}
+          options={[
+            { value: 'ios', label: 'iOS' },
+            { value: 'android', label: 'Android' }
+          ]}
+          onChange={(value) => {
+            const nextPlatform: DevicePlatform = value === 'android' ? 'android' : 'ios'
+            set(selectedPlatformAtom, nextPlatform)
+            syncSelectedDevice(snapshot.devices, nextPlatform)
+          }}
+        />
+        <IconButton
+          icon="refresh"
+          label="Refresh devices and launch profiles"
+          variant="ghost"
+          size="xs"
+          disabled={isBusy}
+          onPress={() => void refreshDevices()}
+        />
+      </Row>
+
+      {platformDevices.length > 0 ? (
+        <Select
+          label="Device"
+          labelHidden
+          value={selectedDevice || platformDevices[0].id}
+          options={platformDevices.map((d) => ({
+            value: d.id,
+            label: d.state === 'booted' ? `${d.name} · booted` : d.name
+          }))}
+          onChange={(value) => set(selectedDeviceAtom, value)}
+        />
+      ) : (
+        <Text muted size="xs">
+          Loading devices or no {platform === 'ios' ? 'iOS Simulators' : 'Android Emulators'} available.
+        </Text>
+      )}
+
+      {profiles.length > 1 ? (
+        <Select
+          label="Launch profile"
+          value={selectedProfile || profiles[0].id}
+          options={profiles.map((profile) => ({
+            value: profile.id,
+            label: profile.name
+          }))}
+          onChange={(value) => set(selectedProfileAtom, value)}
+        />
+      ) : null}
+
+      <Row gap="xs" wrap>
+        <Button
+          variant="solid"
+          tone="accent"
+          size="sm"
+          icon="play"
+          disabled={isBusy}
+          onPress={() => void launchApp()}
+        >
+          {platform === 'ios' ? 'Launch iOS' : 'Launch Android'}
+        </Button>
+        {snapshot.flutterTerminalId ? (
+          <Button
+            variant="outline"
+            size="sm"
+            icon="zap"
+            disabled={isBusy}
+            tooltip="Hot Reload (r)"
+            onPress={() => void flutterControl('reload')}
+          >
+            Reload
+          </Button>
+        ) : null}
+        {snapshot.flutterTerminalId ? (
+          <Button
+            variant="outline"
+            size="sm"
+            icon="refresh"
+            disabled={isBusy}
+            tooltip="Hot Restart (R)"
+            onPress={() => void flutterControl('restart')}
+          >
+            Restart
+          </Button>
+        ) : null}
+        {snapshot.flutterTerminalId ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            tone="danger"
+            icon="stop"
+            disabled={busy}
+            tooltip="Stop flutter run (q)"
+            onPress={() => void flutterControl('stop')}
+          >
+            Stop
+          </Button>
+        ) : null}
+      </Row>
+
+      {snapshot.launchMessage ? (
+        <Row gap="xs" align="center">
+          <Spinner label="Launching app" />
+          <Text size="xs" tone="warning">
+            {snapshot.launchMessage}
+          </Text>
+        </Row>
+      ) : null}
+
+      {snapshot.launching && snapshot.launchLogs.length > 0 ? (
+        <Code block>{snapshot.launchLogs.join('\n')}</Code>
+      ) : null}
+    </Stack>
+  )
+
+  if (snapshot.status === 'connected' && !snapshot.launching) {
+    return (
+      <Stack gap="sm">
+        <Row gap="xs" wrap>
+          <Button
+            variant="outline"
+            size="sm"
+            icon="layers"
+            disabled={busy}
+            tooltip="Open or focus Orca's embedded emulator tab"
+            onPress={() => void openDeviceWindow()}
+          >
+            Emulator tab
+          </Button>
+          {snapshot.flutterTerminalId ? (
+            <Button
+              variant="outline"
+              size="sm"
+              icon="zap"
+              disabled={busy}
+              tooltip="Hot Reload (r)"
+              onPress={() => void flutterControl('reload')}
+            >
+              Reload
+            </Button>
+          ) : null}
+          {snapshot.flutterTerminalId ? (
+            <Button
+              variant="outline"
+              size="sm"
+              icon="refresh"
+              disabled={busy}
+              tooltip="Hot Restart (R)"
+              onPress={() => void flutterControl('restart')}
+            >
+              Restart
+            </Button>
+          ) : null}
+          {snapshot.flutterTerminalId ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              tone="danger"
+              icon="stop"
+              disabled={busy}
+              tooltip="Stop flutter run (q)"
+              onPress={() => void flutterControl('stop')}
+            >
+              Stop
+            </Button>
+          ) : null}
+        </Row>
+
+        {snapshot.launchLogs.length > 0 || snapshot.flutterTerminalId ? (
+          <Collapsible title="flutter run console" defaultOpen={false}>
+            <Stack gap="xs">
+              <Row justify="end">
+                <Button size="xs" variant="ghost" icon="refresh" disabled={busy} onPress={() => void refreshLogs()}>
+                  Refresh logs
+                </Button>
+              </Row>
+              {snapshot.launchLogs.length > 0 ? (
+                <Code block>{snapshot.launchLogs.join('\n')}</Code>
+              ) : (
+                <Text muted size="xs">
+                  Click Refresh logs to read the latest terminal output.
+                </Text>
+              )}
+            </Stack>
+          </Collapsible>
+        ) : null}
+
+        <Collapsible title="Switch platform / relaunch (iOS / Android)" defaultOpen={false}>
+          {content}
+        </Collapsible>
+      </Stack>
+    )
+  }
+
+  return (
+    <Card title="Launch App" description="Pick a target platform and launch with one click">
+      {content}
+    </Card>
+  )
+}
+
+function DraftCard(props: {
+  draft: WidgetDraft
+  feedbackValue: string
+  workspacePath: string | null
+  hasTarget: boolean
+  busy: boolean
+}) {
+  const { draft, feedbackValue, workspacePath, hasTarget, busy } = props
+  const sourceLabel = draft.location
+    ? `${shortenFilePath(draft.location.file, workspacePath)}:${draft.location.line}:${draft.location.column}`
+    : null
+
+  return (
+    <Card
+      title={`Selected · ${draft.widgetName}`}
+      description={draft.textPreview ? `"${draft.textPreview.slice(0, 72)}"` : 'Tap another widget to re-select'}
+    >
+      <Stack gap="sm">
+        {draft.candidates.length > 1 ? (
+          <Select
+            label="Widget or parent"
+            value={String(draft.selectedCandidateIndex)}
+            options={draft.candidates.map((candidate, index) => ({
+              value: String(index),
+              label: formatCandidateOption(candidate, index, workspacePath)
+            }))}
+            onChange={(value) => {
+              const idx = Number.parseInt(value, 10)
+              if (!Number.isNaN(idx)) {
+                void updateDraft({ selectedCandidateIndex: idx })
+              }
+            }}
+          />
+        ) : null}
+
+        {sourceLabel ? <Code>{sourceLabel}</Code> : null}
+
+        {draft.widgetPath.length > 0 ? (
+          <Text muted size="xs" truncate>
+            {draft.widgetPath.join(' › ')}
+          </Text>
+        ) : null}
+
+        <RadioGroup
+          label="Draft intent"
+          labelHidden
+          orientation="horizontal"
+          value={draft.intent}
+          options={[
+            { value: 'change', label: 'Change' },
+            { value: 'question', label: 'Question' }
+          ]}
+          onChange={(value) => {
+            const intent: AnnotationIntent = value === 'question' ? 'question' : 'change'
+            void updateDraft({ intent })
+          }}
+        />
+
+        <Textarea
+          label="Feedback for selected widget"
+          labelHidden
+          rows={2}
+          value={feedbackValue}
+          placeholder="What should change? (Tapping another widget keeps your text)"
+          onChange={(value) => onDraftFeedbackInput(value)}
+          onSubmit={() => void commitDraft()}
+        />
+
+        <Row gap="xs" wrap>
+          <Button variant="solid" tone="accent" size="sm" icon="add" disabled={busy} onPress={() => void commitDraft()}>
+            Add
+          </Button>
+          {hasTarget ? (
+            <Button variant="outline" size="sm" icon="agent" disabled={busy} onPress={() => void sendDraft()}>
+              Send now
+            </Button>
+          ) : (
+            <Button variant="outline" size="sm" icon="copy" disabled={busy} onPress={() => void copyDraft()}>
+              Copy
+            </Button>
+          )}
+          <Button variant="ghost" size="sm" disabled={busy} onPress={() => void discardDraft()}>
+            Discard
+          </Button>
+        </Row>
+      </Stack>
+    </Card>
+  )
+}
+
+function AnnotationCard(props: { item: WidgetAnnotation; index: number; workspacePath: string | null }) {
+  const { item, index, workspacePath } = props
+  const sourceLabel = item.location
+    ? `${shortenFilePath(item.location.file, workspacePath)}:${item.location.line}:${item.location.column}`
+    : null
+
+  return (
+    <Card
+      title={`${index + 1}. ${item.widgetName}`}
+      description={item.textPreview ? `"${item.textPreview.slice(0, 72)}"` : undefined}
+    >
+      <Stack gap="sm">
+        <Row justify="between" align="center">
+          <RadioGroup
+            label="Annotation intent"
+            labelHidden
+            orientation="horizontal"
+            value={item.intent}
+            options={[
+              { value: 'change', label: 'Change' },
+              { value: 'question', label: 'Question' }
+            ]}
+            onChange={(value) => {
+              const intent: AnnotationIntent = value === 'question' ? 'question' : 'change'
+              void updateAnnotation(item.id, { intent })
+            }}
+          />
+          <IconButton
+            icon="delete"
+            label="Remove annotation"
+            variant="ghost"
+            size="xs"
+            tone="danger"
+            onPress={() => void removeAnnotation(item.id)}
+          />
+        </Row>
+
+        {sourceLabel ? <Code>{sourceLabel}</Code> : null}
+
+        {item.widgetPath.length > 0 ? (
+          <Text muted size="xs" truncate>
+            {item.widgetPath.join(' › ')}
+          </Text>
+        ) : null}
+
+        <Textarea
+          label="Widget feedback"
+          labelHidden
+          rows={2}
+          value={item.feedback}
+          placeholder="Describe what to change or ask…"
+          onChange={(value) => onAnnotationFeedbackInput(item.id, value)}
+        />
+      </Stack>
+    </Card>
+  )
+}
+
+export default function Panel() {
+  const snapshot = read(snapshotAtom)
+  const manualUrl = read(manualUrlAtom)
+  const selectedTarget = read(selectedTargetAtom)
+  const selectedPlatform = read(selectedPlatformAtom)
+  const selectedDevice = read(selectedDeviceAtom)
+  const selectedProfile = read(selectedProfileAtom)
+  const busy = read(busyAtom)
+  const notice = read(feedbackNoticeAtom)
+  const draftFeedback = read(draftFeedbackAtom)
+  const annotationFeedbacks = read(annotationFeedbacksAtom)
+  const effectiveAnnotations = snapshot.annotations.map((item) => {
+    const local = annotationFeedbacks[item.id]
+    return local !== undefined && local !== item.feedback ? { ...item, feedback: local } : item
+  })
+  const markdown = formatFlutterFeedbackMarkdown(effectiveAnnotations, snapshot.workspacePath)
+  const hasTarget = snapshot.targets.length > 0 && Boolean(selectedTarget)
+
+  return (
+    <Stack gap="md">
+      <Row justify="between" align="center">
+        <Heading level={2}>Flutter Annotator</Heading>
+        {statusBadge(snapshot)}
+      </Row>
+
+      <Stack gap="sm">
+        <Row gap="xs" wrap>
+          <Button
+            variant="solid"
+            tone={snapshot.inspecting ? 'danger' : 'accent'}
+            icon={snapshot.inspecting ? 'stop' : 'layers'}
+            disabled={busy || snapshot.launching}
+            onPress={() => void toggleInspect()}
+          >
+            {snapshot.inspecting ? 'Stop annotating' : 'Annotate widget'}
+          </Button>
+          {snapshot.status === 'connected' ? (
+            <Button
+              variant="outline"
+              size="sm"
+              icon="refresh"
+              disabled={busy}
+              tooltip="Capture the currently selected inspector widget into the draft"
+              onPress={() => void captureCurrent()}
+            >
+              Capture
+            </Button>
+          ) : (
+            <Button variant="outline" size="sm" icon="plug" disabled={busy} onPress={() => void discover()}>
+              Find flutter run
+            </Button>
+          )}
+          {busy ? <Spinner label="Working" /> : null}
+        </Row>
+
+        {snapshot.inspecting && !snapshot.draft ? (
+          <Text size="xs" tone="accent">
+            Inspect mode is active: tap any widget on the simulator to preview it in the draft card, then click Add.
+          </Text>
+        ) : null}
+
+        {snapshot.lastError ? (
+          <Text size="xs" tone="danger">
+            {snapshot.lastError}
+          </Text>
+        ) : null}
+
+        {notice ? (
+          <Text size="xs" tone="success">
+            {notice}
+          </Text>
+        ) : null}
+      </Stack>
+
+      <LaunchSection
+        snapshot={snapshot}
+        platform={selectedPlatform}
+        selectedDevice={selectedDevice}
+        selectedProfile={selectedProfile}
+        busy={busy}
+      />
+
+      {snapshot.draft ? (
+        <DraftCard
+          draft={snapshot.draft}
+          feedbackValue={draftFeedback ?? snapshot.draft.feedback}
+          workspacePath={snapshot.workspacePath}
+          hasTarget={hasTarget}
+          busy={busy}
+        />
+      ) : null}
+
+      <Collapsible
+        title="Dart VM Service connection"
+        description={snapshot.vmServiceUrl || 'Auto-discover from terminal or enter URL manually'}
+        defaultOpen={false}
+      >
+        <Stack gap="sm">
+          <Input
+            label="Dart VM Service URL"
+            placeholder="http://127.0.0.1:54321/token=/"
+            value={manualUrl}
+            onChange={(value) => set(manualUrlAtom, value)}
+            onSubmit={() => void connectManual()}
+          />
+          <Row gap="xs">
+            <Button size="sm" variant="solid" disabled={busy || !manualUrl.trim()} onPress={() => void connectManual()}>
+              Connect
+            </Button>
+            <Button size="sm" variant="outline" disabled={busy} onPress={() => void discover()}>
+              Auto-discover
+            </Button>
+            {snapshot.status === 'connected' ? (
+              <Button size="sm" variant="ghost" disabled={busy} onPress={() => void disconnect()}>
+                Disconnect
+              </Button>
+            ) : null}
+          </Row>
+        </Stack>
+      </Collapsible>
+
+      <Separator />
+
+      {snapshot.annotations.length === 0 ? (
+        snapshot.draft ? null : (
+          <EmptyState
+            icon="layers"
+            title="No annotations yet"
+            description="Pick iOS or Android, click Launch, enable Annotate widget, and tap widgets on screen."
+          />
+        )
+      ) : (
+        <Stack gap="sm">
+          <Row justify="between" align="center">
+            <Heading level={3}>Annotations</Heading>
+            <Badge tone="neutral">{snapshot.annotations.length}</Badge>
+          </Row>
+
+          {effectiveAnnotations.map((item, index) => (
+            <AnnotationCard
+              key={item.id}
+              item={item}
+              index={index}
+              workspacePath={snapshot.workspacePath}
+            />
+          ))}
+
+          <Separator />
+
+          <Stack gap="sm">
+            {snapshot.targets.length > 0 ? (
+              <Select
+                label="Send to agent terminal"
+                value={selectedTarget}
+                options={snapshot.targets.map((target) => ({
+                  value: target.terminalId,
+                  label: target.label
+                }))}
+                onChange={(value) => set(selectedTargetAtom, value)}
+              />
+            ) : (
+              <Text muted size="xs">
+                No open agent terminals found — click Copy Markdown and paste into your agent chat (Cmd+V).
+              </Text>
+            )}
+
+            <Row gap="xs" wrap>
+              {snapshot.targets.length > 0 ? (
+                <Button
+                  variant="solid"
+                  tone="accent"
+                  icon="agent"
+                  disabled={busy}
+                  onPress={() => void sendToAgent()}
+                >
+                  Send to agent
+                </Button>
+              ) : null}
+              <Button
+                variant={snapshot.targets.length > 0 ? 'outline' : 'solid'}
+                tone={snapshot.targets.length > 0 ? 'neutral' : 'accent'}
+                icon="copy"
+                disabled={busy}
+                onPress={() => void copyMarkdown()}
+              >
+                Copy Markdown
+              </Button>
+              <Button variant="ghost" size="sm" tone="danger" disabled={busy} onPress={() => void clearAnnotations()}>
+                Clear
+              </Button>
+            </Row>
+
+            <Collapsible title="Markdown preview">
+              <Code block>{markdown}</Code>
+            </Collapsible>
+          </Stack>
+        </Stack>
+      )}
+    </Stack>
+  )
+}
