@@ -71,6 +71,13 @@ export interface AgentTarget {
   state: string
 }
 
+export interface WorkflowTemplateSummary {
+  id: string
+  title: string
+  source: 'project' | 'library'
+  missingWorkers: string[]
+}
+
 export interface AnnotatorSnapshot {
   status: ConnectionStatus
   vmServiceUrl: string
@@ -87,6 +94,9 @@ export interface AnnotatorSnapshot {
   targets: AgentTarget[]
   devices: FlutterDevice[]
   launchProfiles: LaunchProfile[]
+  workflowAvailable: boolean
+  workflowTemplates: WorkflowTemplateSummary[]
+  workflowDefaultAgent: string | null
   workspaceId: string | null
   workspacePath: string | null
 }
@@ -105,6 +115,7 @@ declare module 'orca' {
     }
     'annotator.openDeviceWindow': { output: { opened: boolean } }
     'annotator.refreshLogs': { output: AnnotatorSnapshot }
+    'annotator.copyLogs': { output: { copied: boolean; length: number } }
     'annotator.discover': { output: AnnotatorSnapshot }
     'annotator.connect': { input: { url: string }; output: AnnotatorSnapshot }
     'annotator.disconnect': { output: AnnotatorSnapshot }
@@ -142,6 +153,27 @@ declare module 'orca' {
     'annotator.sendToAgent': {
       input: { terminalId: string; clearAfterSend?: boolean }
       output: { sent: boolean; markdown: string; snapshot: AnnotatorSnapshot }
+    }
+    'annotator.startWorkflow': {
+      input: {
+        templateId: string
+        source: 'project' | 'library'
+        mode: 'run' | 'prefill'
+        objective?: string
+        worktreeName?: string
+        baseBranch?: string
+        useDraft?: boolean
+        draftIntent?: AnnotationIntent
+        draftFeedback?: string
+        clearAfterSend?: boolean
+      }
+      output: {
+        ok: boolean
+        mode: 'run' | 'prefill'
+        jobId?: string
+        error?: string
+        snapshot: AnnotatorSnapshot
+      }
     }
   }
 

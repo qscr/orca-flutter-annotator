@@ -24,7 +24,8 @@ import type {
   FlutterDevice,
   LaunchProfile,
   WidgetAnnotation,
-  WidgetDraft
+  WidgetDraft,
+  WorkflowTemplateSummary
 } from './protocol'
 import {
   extractVmServiceUriFromTerminal,
@@ -33,11 +34,19 @@ import {
   type SelectedWidgetInfo,
   type WebSocketFactory
 } from './vm_service'
+import {
+  buildWorkflowObjective,
+  createWorkflowIpcClient,
+  DISABLED_WORKFLOW_CLIENT,
+  suggestWorkflowWorktreeName,
+  type WorkflowClient
+} from './workflow_bridge'
 
 const STATUS_BAR_ID = 'flutter-annotator-status'
 const DEFAULT_WORKSPACE_KEY = '__default__'
 const LEGACY_STORAGE_ANNOTATIONS = 'annotations'
 const LEGACY_STORAGE_VM_URL = 'vmServiceUrl'
+const WORKFLOW_STATUS_CACHE_MS = 15_000
 
 export interface WorkerRuntimeOptions {
   createSocket?: WebSocketFactory
@@ -45,6 +54,7 @@ export interface WorkerRuntimeOptions {
   runCommand?: CommandRunner
   fileExists?: (path: string) => boolean
   readFile?: (path: string) => string
+  workflowClient?: WorkflowClient
   pollIntervalMs?: number
   maxPollAttempts?: number
 }
@@ -67,6 +77,10 @@ interface WorkspaceSession {
   annotations: WidgetAnnotation[]
   targets: AgentTarget[]
   launchProfiles: LaunchProfile[]
+  workflowAvailable: boolean
+  workflowTemplates: WorkflowTemplateSummary[]
+  workflowDefaultAgent: string | null
+  workflowCheckedAt: number
   annotationSeq: number
   launchSeq: number
   pollTimer: ReturnType<typeof setTimeout> | null
@@ -172,6 +186,11 @@ function disposeSession(session: WorkspaceSession): void {
 export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
   const copyClipboard = options.copyToClipboard ?? defaultCopyToClipboard
   const runCommand = options.runCommand ?? defaultCommandRunner
+  const workflowClient =
+    options.workflowClient ??
+    (process.env.NODE_TEST_CONTEXT
+      ? DISABLED_WORKFLOW_CLIENT
+      : createWorkflowIpcClient({ runCommand, fileExists: options.fileExists }))
   const pollIntervalMs = options.pollIntervalMs ?? 1200
   const maxPollAttempts = options.maxPollAttempts ?? 120
 
@@ -217,6 +236,10 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
         annotations: [],
         targets: [],
         launchProfiles: [DEFAULT_LAUNCH_PROFILE],
+        workflowAvailable: false,
+        workflowTemplates: [],
+        workflowDefaultAgent: null,
+        workflowCheckedAt: 0,
         annotationSeq: 1,
         launchSeq: 0,
         pollTimer: null,
@@ -282,6 +305,9 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
         targets: session.targets,
         devices,
         launchProfiles: session.launchProfiles,
+        workflowAvailable: session.workflowAvailable,
+        workflowTemplates: session.workflowTemplates,
+        workflowDefaultAgent: session.workflowDefaultAgent,
         workspaceId: session.workspaceId,
         workspacePath: session.workspacePath
       }
@@ -335,6 +361,20 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
     async function refreshDevicesList(): Promise<void> {
       devices = await listAvailableDevices(runCommand)
       devicesLoaded = true
+    }
+
+    async function refreshWorkflowStatus(session: WorkspaceSession, force = false): Promise<void> {
+      const now = Date.now()
+      if (!force && session.workflowCheckedAt > 0 && now - session.workflowCheckedAt < WORKFLOW_STATUS_CACHE_MS) {
+        return
+      }
+      const status = await workflowClient
+        .fetchStatus(session.projectPath ?? session.workspacePath)
+        .catch(() => ({ available: false, templates: [], defaultAgent: null }))
+      session.workflowAvailable = status.available
+      session.workflowTemplates = status.templates
+      session.workflowDefaultAgent = status.defaultAgent
+      session.workflowCheckedAt = Date.now()
     }
 
     async function resolveActiveSession(options?: { refreshDetails?: boolean }): Promise<WorkspaceSession> {
@@ -409,6 +449,7 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
       }
 
       session.targets = nextTargets
+      await refreshWorkflowStatus(session)
       return session
     }
 
@@ -530,10 +571,10 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
 
         void (async () => {
           const readResult = await orca.host
-            .call('terminal.read', { terminalId, maxLines: 120 })
+            .call('terminal.read', { terminalId, maxLines: 300 })
             .catch(() => null)
           const text = readResult?.lines?.join('\n') ?? ''
-          const cleanLines = stripAnsiLines(text, 14)
+          const cleanLines = stripAnsiLines(text, 24)
           if (cleanLines.length > 0) {
             session.launchLogs = cleanLines
             const stage = detectLaunchStage(cleanLines)
@@ -560,6 +601,10 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
 
           const failureLine = detectTerminalLaunchFailure(text)
           if (failureLine) {
+            const detailedLogs = stripAnsiLines(text, 100)
+            if (detailedLogs.length > 0) {
+              session.launchLogs = detailedLogs
+            }
             session.launching = false
             session.launchMessage = null
             session.lastError = `flutter run failed: ${failureLine}`
@@ -569,10 +614,14 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
           }
 
           if (attempt + 1 >= maxPollAttempts) {
+            const detailedLogs = stripAnsiLines(text, 100)
+            if (detailedLogs.length > 0) {
+              session.launchLogs = detailedLogs
+            }
             session.launching = false
             session.launchMessage = null
             session.lastError =
-              'Timed out waiting for Dart VM Service in the `flutter run` terminal. Check the logs above and click Find flutter run.'
+              'Timed out waiting for Dart VM Service in the `flutter run` terminal. Check the logs below and click Find flutter run.'
             await syncStatusBar(session)
             postSnapshot(session)
             return
@@ -713,7 +762,7 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
 
     orca.panels.handle('annotator.refreshDevices', async () => {
       const session = await resolveActiveSession()
-      await refreshDevicesList()
+      await Promise.all([refreshDevicesList(), refreshWorkflowStatus(session, true)])
       postSnapshot(session)
       return buildSnapshot(session)
     })
@@ -764,14 +813,21 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
       const session = await resolveActiveSession()
       if (session.flutterTerminalId) {
         const readResult = await orca.host
-          .call('terminal.read', { terminalId: session.flutterTerminalId, maxLines: 120 })
+          .call('terminal.read', { terminalId: session.flutterTerminalId, maxLines: 300 })
           .catch(() => null)
         if (readResult?.lines?.length) {
-          session.launchLogs = stripAnsiLines(readResult.lines.join('\n'), 14)
+          session.launchLogs = stripAnsiLines(readResult.lines.join('\n'), 100)
         }
       }
       postSnapshot(session)
       return buildSnapshot(session)
+    })
+
+    orca.panels.handle('annotator.copyLogs', async () => {
+      const session = await resolveActiveSession({ refreshDetails: false })
+      const text = session.launchLogs.join('\n')
+      const copied = text.length > 0 ? copyClipboard(text) : false
+      return { copied, length: text.length }
     })
 
     orca.panels.handle('annotator.discover', async () => {
@@ -1003,6 +1059,91 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
       }
       return { sent: result.accepted, markdown, snapshot: buildSnapshot(session) }
     })
+
+    orca.panels.handle(
+      'annotator.startWorkflow',
+      async ({
+        templateId,
+        source,
+        mode,
+        objective,
+        worktreeName,
+        baseBranch,
+        useDraft,
+        draftIntent,
+        draftFeedback,
+        clearAfterSend
+      }) => {
+        const session = await resolveActiveSession({ refreshDetails: false })
+        let items: WidgetAnnotation[] = []
+        if (useDraft) {
+          if (!session.draft) {
+            return { ok: false, mode, error: 'No selected widget draft', snapshot: buildSnapshot(session) }
+          }
+          const finalized: WidgetDraft = {
+            ...session.draft,
+            intent: draftIntent ?? session.draft.intent,
+            feedback: draftFeedback !== undefined ? draftFeedback : session.draft.feedback
+          }
+          items = [draftToAnnotation(finalized, 'draft')]
+        } else {
+          items = session.annotations
+        }
+
+        const markdown = formatFlutterFeedbackMarkdown(items, session.workspacePath)
+        if (!markdown) {
+          return { ok: false, mode, error: 'No annotations to send to Workflow', snapshot: buildSnapshot(session) }
+        }
+
+        const resolvedObjective = objective?.trim() || buildWorkflowObjective(items)
+        const resolvedWorktree = worktreeName?.trim() || suggestWorkflowWorktreeName(items)
+        const requestPayload = {
+          source,
+          templateId,
+          projectPath: session.projectPath ?? session.workspacePath,
+          objective: resolvedObjective,
+          description: markdown,
+          worktreeName: resolvedWorktree,
+          baseBranch: baseBranch?.trim() || null,
+          agent: session.workflowDefaultAgent ?? undefined
+        }
+
+        if (mode === 'prefill') {
+          const result = await workflowClient.prefill(requestPayload)
+          if (!result.ok) {
+            session.lastError = result.error ?? 'Failed to prefill Workflow form'
+            postSnapshot(session)
+            return { ok: false, mode, error: session.lastError, snapshot: buildSnapshot(session) }
+          }
+          session.lastError = null
+          postSnapshot(session)
+          return { ok: true, mode, snapshot: buildSnapshot(session) }
+        }
+
+        const result = await workflowClient.instantiate(requestPayload)
+        if (!result.ok) {
+          session.lastError = result.error ?? 'Failed to start Workflow run'
+          postSnapshot(session)
+          return { ok: false, mode, error: session.lastError, snapshot: buildSnapshot(session) }
+        }
+
+        session.lastError = null
+        if (clearAfterSend !== false) {
+          if (useDraft) {
+            session.draft = null
+          } else {
+            session.annotations = []
+            await persistAnnotations(session)
+            if (session.client.isConnected && session.client.isInspecting) {
+              await session.client.setInspectMode(false).catch(() => undefined)
+            }
+            await syncStatusBar(session)
+          }
+        }
+        postSnapshot(session)
+        return { ok: true, mode, jobId: result.jobId, snapshot: buildSnapshot(session) }
+      }
+    )
 
     orca.commands.register('flutter-annotator.toggleInspect', async () => {
       const session = await resolveActiveSession()

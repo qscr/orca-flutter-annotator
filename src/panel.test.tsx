@@ -29,6 +29,9 @@ test('panel shows draft card on widget selection, switches parent, commits and s
       { id: 'emulator-5554', name: 'Pixel', platform: 'android', state: 'booted' }
     ],
     launchProfiles: [{ id: 'default', name: 'Default (flutter run)', source: 'default' }],
+    workflowAvailable: false,
+    workflowTemplates: [],
+    workflowDefaultAgent: null,
     workspaceId: 'ws-1',
     workspacePath: '/repo'
   }
@@ -175,6 +178,9 @@ test('panel isolates local draft feedback and manual URL across worktrees', asyn
       targets: [{ terminalId: 'term-agent-1', label: 'Agent 1', agent: 'claude', state: 'waiting' }],
       devices: [],
       launchProfiles: [{ id: 'default', name: 'Default (flutter run)', source: 'default' }],
+      workflowAvailable: false,
+      workflowTemplates: [],
+      workflowDefaultAgent: null,
       workspaceId: 'ws-1',
       workspacePath: '/repo-a'
     },
@@ -209,6 +215,9 @@ test('panel isolates local draft feedback and manual URL across worktrees', asyn
       targets: [],
       devices: [],
       launchProfiles: [{ id: 'default', name: 'Default (flutter run)', source: 'default' }],
+      workflowAvailable: false,
+      workflowTemplates: [],
+      workflowDefaultAgent: null,
       workspaceId: 'ws-2',
       workspacePath: '/repo-b'
     }
@@ -258,6 +267,144 @@ test('panel isolates local draft feedback and manual URL across worktrees', asyn
   await view.press({ text: 'Add' })
   assert.equal(committedByWs['ws-1'], 'Worktree 1 note')
 
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('panel shows Workflow pipeline controls when workflow plugin is available and launches runs', async () => {
+  let snapshot: AnnotatorSnapshot = {
+    status: 'connected',
+    vmServiceUrl: 'ws://127.0.0.1:54321/tok=/ws',
+    isolateName: 'main',
+    inspecting: false,
+    launching: false,
+    launchMessage: null,
+    launchLogs: [],
+    activeDevice: null,
+    flutterTerminalId: null,
+    lastError: null,
+    draft: null,
+    annotations: [
+      {
+        id: 'ann_1',
+        widgetName: 'FilledButton',
+        location: { file: 'file:///repo/lib/home.dart', line: 15, column: 4 },
+        widgetPath: ['HomePage', 'FilledButton'],
+        intent: 'change',
+        feedback: 'Increase corner radius',
+        createdAt: 1
+      }
+    ],
+    targets: [],
+    devices: [],
+    launchProfiles: [{ id: 'default', name: 'Default (flutter run)', source: 'default' }],
+    workflowAvailable: true,
+    workflowTemplates: [
+      { id: 'bugfix', title: 'Bugfix', source: 'library', missingWorkers: [] },
+      { id: 'main', title: 'Development', source: 'project', missingWorkers: [] }
+    ],
+    workflowDefaultAgent: 'claude',
+    workspaceId: 'ws-wf',
+    workspacePath: '/repo'
+  }
+
+  const calls: Array<{ templateId: string; source: string; mode: string; objective?: string }> = []
+
+  const host = mockHost({
+    requests: {
+      'annotator.state': () => snapshot,
+      'annotator.startWorkflow': (input) => {
+        calls.push({
+          templateId: input.templateId,
+          source: input.source,
+          mode: input.mode,
+          objective: input.objective
+        })
+        if (input.mode === 'run') {
+          snapshot = { ...snapshot, annotations: [] }
+        }
+        return { ok: true, mode: input.mode, jobId: input.mode === 'run' ? 'job_1' : undefined, snapshot }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  assert.ok(view.find({ text: 'Start Workflow' }))
+  assert.ok(view.find({ text: 'Open in Workflow' }))
+
+  await view.select({ label: 'Workflow template' }, 'project:main')
+  await view.type({ label: 'Objective (optional)' }, 'Polish home CTA')
+  await view.press({ text: 'Open in Workflow' })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].mode, 'prefill')
+  assert.equal(calls[0].templateId, 'main')
+  assert.equal(calls[0].source, 'project')
+  assert.equal(calls[0].objective, 'Polish home CTA')
+
+  await view.press({ text: 'Start Workflow' })
+  assert.equal(calls.length, 2)
+  assert.equal(calls[1].mode, 'run')
+  assert.ok(view.find({ type: 'EmptyState' }))
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('panel shows launch console with error logs and Copy/Refresh actions when launch fails', async () => {
+  let copiedLogs = false
+  let refreshedLogs = false
+  const snapshot: AnnotatorSnapshot = {
+    status: 'disconnected',
+    vmServiceUrl: '',
+    isolateName: null,
+    inspecting: false,
+    launching: false,
+    launchMessage: null,
+    launchLogs: [
+      'Running Xcode build...',
+      "ios/Flutter/Debug.xcconfig:3: could not find included file '../../build/brand/ios/Brand.xcconfig'",
+      'Error launching application on iPhone 18 Pro.'
+    ],
+    activeDevice: { id: 'iphone-18', name: 'iPhone 18 Pro', platform: 'ios', state: 'booted' },
+    flutterTerminalId: 'term-flutter-failed',
+    lastError: 'flutter run failed: Error launching application on iPhone 18 Pro.',
+    draft: null,
+    annotations: [],
+    targets: [],
+    devices: [{ id: 'iphone-18', name: 'iPhone 18 Pro', platform: 'ios', state: 'booted' }],
+    launchProfiles: [{ id: 'default', name: 'Default (flutter run)', source: 'default' }],
+    workflowAvailable: false,
+    workflowTemplates: [],
+    workflowDefaultAgent: null,
+    workspaceId: 'ws-err',
+    workspacePath: '/repo'
+  }
+
+  const host = mockHost({
+    requests: {
+      'annotator.state': () => snapshot,
+      'annotator.copyLogs': () => {
+        copiedLogs = true
+        return { copied: true, length: snapshot.launchLogs.join('\n').length }
+      },
+      'annotator.refreshLogs': () => {
+        refreshedLogs = true
+        return snapshot
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  assert.ok(view.find({ text: 'Copy logs' }))
+  assert.ok(view.find({ text: 'Refresh logs' }))
+  assert.ok(view.find({ type: 'CodeView' }))
+
+  await view.press({ text: 'Copy logs' })
+  await view.press({ text: 'Refresh logs' })
+  assert.equal(copiedLogs, true)
+  assert.equal(refreshedLogs, true)
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()

@@ -503,3 +503,108 @@ test('worker maintains completely isolated context per worktree', async () => {
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
+
+test('worker discovers Workflow templates and sends annotations via prefill and run modes', async () => {
+  const prefillPayloads: Array<{ templateId: string; objective: string; description: string }> = []
+  const instantiatePayloads: Array<{ templateId: string; objective: string; description: string; worktreeName?: string }> = []
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'ws-wf',
+        branch: 'mobile',
+        displayName: 'mobile',
+        terminals: []
+      },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'ws-wf',
+            kind: 'worktree',
+            name: 'mobile',
+            projectId: 'proj-1',
+            path: '/repo-wt',
+            branch: 'mobile',
+            hostId: 'local'
+          }
+        ],
+        truncated: false
+      },
+      'project.list': {
+        projects: [{ id: 'proj-1', name: 'my-app', kind: 'git', hostId: 'local', path: '/repo' }],
+        truncated: false
+      },
+      'agents.list': { agents: [] },
+      'statusBar.update': { ok: true }
+    }
+  })
+
+  const activator = createWorkerActivator({
+    createSocket: () => new StubVmSocket(),
+    fileExists: () => false,
+    runCommand: async () => ({ stdout: '{"ok":true,"result":[]}', stderr: '' }),
+    workflowClient: {
+      async fetchStatus(projectPath) {
+        assert.equal(projectPath, '/repo')
+        return {
+          available: true,
+          defaultAgent: 'claude',
+          templates: [{ id: 'bugfix', title: 'Bugfix', source: 'library', missingWorkers: [] }]
+        }
+      },
+      async prefill(input) {
+        prefillPayloads.push({
+          templateId: input.templateId,
+          objective: input.objective,
+          description: input.description
+        })
+        return { ok: true }
+      },
+      async instantiate(input) {
+        instantiatePayloads.push({
+          templateId: input.templateId,
+          objective: input.objective,
+          description: input.description,
+          worktreeName: input.worktreeName
+        })
+        return { ok: true, jobId: 'job_99' }
+      }
+    }
+  })
+
+  const worker = await mountWorker({ default: activator }, { host })
+  const state = (await worker.request('annotator.state')) as AnnotatorSnapshot
+  assert.equal(state.workflowAvailable, true)
+  assert.equal(state.workflowTemplates.length, 1)
+  assert.equal(state.workflowTemplates[0].id, 'bugfix')
+
+  await worker.request('annotator.connect', { url: 'http://127.0.0.1:54321/tok=/' })
+  await worker.request('annotator.captureCurrent')
+  await worker.request('annotator.commitDraft', { feedback: 'Tighten row padding' })
+
+  const prefilled = (await worker.request('annotator.startWorkflow', {
+    templateId: 'bugfix',
+    source: 'library',
+    mode: 'prefill'
+  })) as { ok: boolean; snapshot: AnnotatorSnapshot }
+  assert.equal(prefilled.ok, true)
+  assert.equal(prefilled.snapshot.annotations.length, 1)
+  assert.equal(prefillPayloads.length, 1)
+  assert.equal(prefillPayloads[0].description.includes('Tighten row padding'), true)
+
+  const started = (await worker.request('annotator.startWorkflow', {
+    templateId: 'bugfix',
+    source: 'library',
+    mode: 'run',
+    worktreeName: 'fix-row-padding'
+  })) as { ok: boolean; jobId?: string; snapshot: AnnotatorSnapshot }
+  assert.equal(started.ok, true)
+  assert.equal(started.jobId, 'job_99')
+  assert.equal(started.snapshot.annotations.length, 0)
+  assert.equal(instantiatePayloads.length, 1)
+  assert.equal(instantiatePayloads[0].worktreeName, 'fix-row-padding')
+  assert.equal(instantiatePayloads[0].description.includes('ServiceRow'), true)
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})

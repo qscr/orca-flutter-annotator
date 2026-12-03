@@ -4,6 +4,7 @@ import {
   Button,
   Card,
   Code,
+  CodeView,
   Collapsible,
   EmptyState,
   Heading,
@@ -32,7 +33,8 @@ import type {
   LaunchProfile,
   ParentWidgetCandidate,
   WidgetAnnotation,
-  WidgetDraft
+  WidgetDraft,
+  WorkflowTemplateSummary
 } from './protocol'
 
 const DEFAULT_WORKSPACE_KEY = '__default__'
@@ -53,6 +55,9 @@ const EMPTY_SNAPSHOT: AnnotatorSnapshot = {
   targets: [],
   devices: [],
   launchProfiles: [],
+  workflowAvailable: false,
+  workflowTemplates: [],
+  workflowDefaultAgent: null,
   workspaceId: null,
   workspacePath: null
 }
@@ -63,6 +68,9 @@ const selectedTargetAtom = atom('selectedTarget', '', { persist: 'workspace' })
 const selectedPlatformAtom = atom<DevicePlatform>('selectedPlatform', 'ios', { persist: 'workspace' })
 const selectedDeviceAtom = atom('selectedDevice', '', { persist: 'workspace' })
 const selectedProfileAtom = atom('selectedProfile', '', { persist: 'workspace' })
+const selectedWorkflowTemplateAtom = atom('selectedWorkflowTemplate', '', { persist: 'workspace' })
+const workflowObjectiveByWorkspaceAtom = atom<Record<string, string>>({})
+const workflowWorktreeByWorkspaceAtom = atom<Record<string, string>>({})
 const busyAtom = atom(false)
 const feedbackNoticeAtom = atom<string | null>(null)
 // Local synchronous text buffers scoped per worktree avoid IPC lag and cross-worktree leaks.
@@ -164,6 +172,32 @@ function syncSelectedDevice(devices: readonly FlutterDevice[], platform: DeviceP
   }
 }
 
+function workflowTemplateKey(template: WorkflowTemplateSummary): string {
+  return `${template.source}:${template.id}`
+}
+
+function syncSelectedWorkflowTemplate(templates: readonly WorkflowTemplateSummary[]): void {
+  const current = read(selectedWorkflowTemplateAtom)
+  if (templates.length === 0) {
+    if (current) set(selectedWorkflowTemplateAtom, '')
+    return
+  }
+  if (!templates.some((tpl) => workflowTemplateKey(tpl) === current)) {
+    const preferred = templates.find((tpl) => tpl.missingWorkers.length === 0) ?? templates[0]
+    set(selectedWorkflowTemplateAtom, workflowTemplateKey(preferred))
+  }
+}
+
+function resolveSelectedWorkflowTemplate(snapshot: AnnotatorSnapshot): WorkflowTemplateSummary | null {
+  if (snapshot.workflowTemplates.length === 0) return null
+  const key = read(selectedWorkflowTemplateAtom)
+  return (
+    snapshot.workflowTemplates.find((tpl) => workflowTemplateKey(tpl) === key) ??
+    snapshot.workflowTemplates.find((tpl) => tpl.missingWorkers.length === 0) ??
+    snapshot.workflowTemplates[0]
+  )
+}
+
 function syncSelectedProfile(profiles: readonly LaunchProfile[]): void {
   const current = read(selectedProfileAtom)
   if (profiles.length === 0) {
@@ -220,6 +254,7 @@ function applySnapshot(next: AnnotatorSnapshot): void {
   }
   syncSelectedDevice(next.devices, read(selectedPlatformAtom))
   syncSelectedProfile(next.launchProfiles)
+  syncSelectedWorkflowTemplate(next.workflowTemplates)
 }
 
 async function runAction<T>(fn: () => Promise<T>): Promise<T | null> {
@@ -273,6 +308,13 @@ async function openDeviceWindow(): Promise<void> {
 async function refreshLogs(): Promise<void> {
   const next = await runAction(() => plugin.request('annotator.refreshLogs'))
   if (next) applySnapshot(next)
+}
+
+async function copyLogs(): Promise<void> {
+  const result = await runAction(() => plugin.request('annotator.copyLogs'))
+  if (result?.copied) {
+    set(feedbackNoticeAtom, 'Console logs copied to clipboard')
+  }
 }
 
 async function discover(): Promise<void> {
@@ -486,6 +528,56 @@ async function sendToAgent(): Promise<void> {
   }
 }
 
+async function startWorkflow(mode: 'run' | 'prefill', options?: { useDraft?: boolean }): Promise<void> {
+  const snapshot = read(snapshotAtom)
+  const template = resolveSelectedWorkflowTemplate(snapshot)
+  if (!template) {
+    set(feedbackNoticeAtom, 'No Workflow template available')
+    return
+  }
+  const wsKey = workspaceKeyOf(snapshot.workspaceId)
+  const useDraft = options?.useDraft === true
+  const result = await runAction(async () => {
+    let draftFeedback: string | undefined
+    if (useDraft) {
+      clearDraftFeedbackTimer(wsKey)
+      draftFeedback = currentDraftFeedback(wsKey)
+    } else {
+      await flushAnnotationFeedbacks()
+    }
+    const objective = (read(workflowObjectiveByWorkspaceAtom)[wsKey] ?? '').trim()
+    const worktreeName = (read(workflowWorktreeByWorkspaceAtom)[wsKey] ?? '').trim()
+    return plugin.request('annotator.startWorkflow', {
+      templateId: template.id,
+      source: template.source,
+      mode,
+      ...(objective ? { objective } : {}),
+      ...(worktreeName ? { worktreeName } : {}),
+      useDraft,
+      ...(draftFeedback !== undefined ? { draftFeedback } : {}),
+      clearAfterSend: mode === 'run'
+    })
+  })
+  if (result) {
+    applySnapshot(result.snapshot)
+    if (result.ok) {
+      if (mode === 'run') {
+        const nextObjectives = { ...read(workflowObjectiveByWorkspaceAtom) }
+        delete nextObjectives[wsKey]
+        set(workflowObjectiveByWorkspaceAtom, nextObjectives)
+        const nextWorktrees = { ...read(workflowWorktreeByWorkspaceAtom) }
+        delete nextWorktrees[wsKey]
+        set(workflowWorktreeByWorkspaceAtom, nextWorktrees)
+        set(feedbackNoticeAtom, `Workflow "${template.title}" started — opened Workflow panel`)
+      } else {
+        set(feedbackNoticeAtom, `Opened Workflow with "${template.title}" prefilled`)
+      }
+    } else if (result.error) {
+      set(feedbackNoticeAtom, result.error)
+    }
+  }
+}
+
 export function setup(ctx: PanelContext): void {
   lastWorkspaceKey = null
   ctx.subscriptions.push({
@@ -670,7 +762,36 @@ function LaunchSection(props: {
       ) : null}
 
       {snapshot.launching && snapshot.launchLogs.length > 0 ? (
-        <Code block>{snapshot.launchLogs.join('\n')}</Code>
+        <CodeView code={snapshot.launchLogs.join('\n')} label="flutter run output" maxHeight="sm" wrap />
+      ) : null}
+
+      {!snapshot.launching && (snapshot.launchLogs.length > 0 || snapshot.flutterTerminalId) ? (
+        <Collapsible
+          title={snapshot.lastError ? 'flutter run console (error logs)' : 'flutter run console'}
+          defaultOpen={Boolean(snapshot.lastError)}
+        >
+          <Stack gap="xs">
+            <Row justify="end" gap="xs">
+              {snapshot.launchLogs.length > 0 ? (
+                <Button size="xs" variant="ghost" icon="copy" disabled={busy} onPress={() => void copyLogs()}>
+                  Copy logs
+                </Button>
+              ) : null}
+              {snapshot.flutterTerminalId ? (
+                <Button size="xs" variant="ghost" icon="refresh" disabled={busy} onPress={() => void refreshLogs()}>
+                  Refresh logs
+                </Button>
+              ) : null}
+            </Row>
+            {snapshot.launchLogs.length > 0 ? (
+              <CodeView code={snapshot.launchLogs.join('\n')} label="flutter run console" maxHeight="md" wrap />
+            ) : (
+              <Text muted size="xs">
+                Click Refresh logs to read the latest terminal output.
+              </Text>
+            )}
+          </Stack>
+        </Collapsible>
       ) : null}
     </Stack>
   )
@@ -731,13 +852,18 @@ function LaunchSection(props: {
         {snapshot.launchLogs.length > 0 || snapshot.flutterTerminalId ? (
           <Collapsible title="flutter run console" defaultOpen={false}>
             <Stack gap="xs">
-              <Row justify="end">
+              <Row justify="end" gap="xs">
+                {snapshot.launchLogs.length > 0 ? (
+                  <Button size="xs" variant="ghost" icon="copy" disabled={busy} onPress={() => void copyLogs()}>
+                    Copy logs
+                  </Button>
+                ) : null}
                 <Button size="xs" variant="ghost" icon="refresh" disabled={busy} onPress={() => void refreshLogs()}>
                   Refresh logs
                 </Button>
               </Row>
               {snapshot.launchLogs.length > 0 ? (
-                <Code block>{snapshot.launchLogs.join('\n')}</Code>
+                <CodeView code={snapshot.launchLogs.join('\n')} label="flutter run console" maxHeight="md" wrap />
               ) : (
                 <Text muted size="xs">
                   Click Refresh logs to read the latest terminal output.
@@ -766,9 +892,10 @@ function DraftCard(props: {
   feedbackValue: string
   workspacePath: string | null
   hasTarget: boolean
+  hasWorkflow: boolean
   busy: boolean
 }) {
-  const { draft, feedbackValue, workspacePath, hasTarget, busy } = props
+  const { draft, feedbackValue, workspacePath, hasTarget, hasWorkflow, busy } = props
   const sourceLabel = draft.location
     ? `${shortenFilePath(draft.location.file, workspacePath)}:${draft.location.line}:${draft.location.column}`
     : null
@@ -842,6 +969,18 @@ function DraftCard(props: {
               Copy
             </Button>
           )}
+          {hasWorkflow ? (
+            <Button
+              variant="outline"
+              size="sm"
+              icon="rocket"
+              disabled={busy}
+              tooltip="Open Workflow panel prefilled with this widget annotation"
+              onPress={() => void startWorkflow('prefill', { useDraft: true })}
+            >
+              Workflow
+            </Button>
+          ) : null}
           <Button variant="ghost" size="sm" disabled={busy} onPress={() => void discardDraft()}>
             Discard
           </Button>
@@ -909,6 +1048,94 @@ function AnnotationCard(props: { item: WidgetAnnotation; index: number; workspac
   )
 }
 
+function WorkflowSection(props: {
+  snapshot: AnnotatorSnapshot
+  selectedTemplateKey: string
+  objective: string
+  worktreeName: string
+  wsKey: string
+  busy: boolean
+}) {
+  const { snapshot, selectedTemplateKey, objective, worktreeName, wsKey, busy } = props
+  if (!snapshot.workflowAvailable || snapshot.workflowTemplates.length === 0) {
+    return null
+  }
+  const activeTemplate =
+    snapshot.workflowTemplates.find((tpl) => workflowTemplateKey(tpl) === selectedTemplateKey) ??
+    snapshot.workflowTemplates[0]
+  const missingWorkers = activeTemplate.missingWorkers
+
+  return (
+    <Collapsible title="Start Workflow pipeline" defaultOpen={true}>
+      <Stack gap="sm">
+        <Select
+          label="Workflow template"
+          value={workflowTemplateKey(activeTemplate)}
+          options={snapshot.workflowTemplates.map((tpl) => ({
+            value: workflowTemplateKey(tpl),
+            label: `${tpl.title} (${tpl.source})${tpl.missingWorkers.length > 0 ? ' · missing workers' : ''}`
+          }))}
+          onChange={(value) => set(selectedWorkflowTemplateAtom, value)}
+        />
+
+        <Input
+          label="Objective (optional)"
+          placeholder="Auto-generated from annotations"
+          value={objective}
+          onChange={(value) =>
+            set(workflowObjectiveByWorkspaceAtom, {
+              ...read(workflowObjectiveByWorkspaceAtom),
+              [wsKey]: value
+            })
+          }
+        />
+
+        <Input
+          label="Worktree name (optional)"
+          placeholder="Auto-generated (e.g. ui-feedback)"
+          value={worktreeName}
+          onChange={(value) =>
+            set(workflowWorktreeByWorkspaceAtom, {
+              ...read(workflowWorktreeByWorkspaceAtom),
+              [wsKey]: value
+            })
+          }
+        />
+
+        {missingWorkers.length > 0 ? (
+          <Text size="xs" tone="warning">
+            Missing worker cards: {missingWorkers.join(', ')}. Use Open in Workflow to configure them first.
+          </Text>
+        ) : null}
+
+        <Row gap="xs" wrap>
+          <Button
+            variant="solid"
+            tone="accent"
+            size="sm"
+            icon="rocket"
+            disabled={busy || missingWorkers.length > 0}
+            tooltip="Create a Workflow Run with these annotations in the coordinator prompt"
+            onPress={() => void startWorkflow('run')}
+          >
+            Start Workflow
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            icon="open-external"
+            disabled={busy}
+            tooltip="Open Workflow View with these annotations prefilled in the launch form"
+            onPress={() => void startWorkflow('prefill')}
+          >
+            Open in Workflow
+          </Button>
+        </Row>
+      </Stack>
+    </Collapsible>
+  )
+}
+
 export default function Panel() {
   const snapshot = read(snapshotAtom)
   const manualUrl = read(manualUrlAtom)
@@ -916,17 +1143,21 @@ export default function Panel() {
   const selectedPlatform = read(selectedPlatformAtom)
   const selectedDevice = read(selectedDeviceAtom)
   const selectedProfile = read(selectedProfileAtom)
+  const selectedWorkflowTemplate = read(selectedWorkflowTemplateAtom)
   const busy = read(busyAtom)
   const notice = read(feedbackNoticeAtom)
   const wsKey = workspaceKeyOf(snapshot.workspaceId)
   const draftFeedback = read(draftFeedbackByWorkspaceAtom)[wsKey] ?? null
   const annotationFeedbacks = read(annotationFeedbacksByWorkspaceAtom)[wsKey] ?? {}
+  const workflowObjective = read(workflowObjectiveByWorkspaceAtom)[wsKey] ?? ''
+  const workflowWorktree = read(workflowWorktreeByWorkspaceAtom)[wsKey] ?? ''
   const effectiveAnnotations = snapshot.annotations.map((item) => {
     const local = annotationFeedbacks[item.id]
     return local !== undefined && local !== item.feedback ? { ...item, feedback: local } : item
   })
   const markdown = formatFlutterFeedbackMarkdown(effectiveAnnotations, snapshot.workspacePath)
   const hasTarget = snapshot.targets.length > 0 && Boolean(selectedTarget)
+  const hasWorkflow = snapshot.workflowAvailable && snapshot.workflowTemplates.length > 0
 
   return (
     <Stack gap="md">
@@ -998,6 +1229,7 @@ export default function Panel() {
           feedbackValue={draftFeedback ?? snapshot.draft.feedback}
           workspacePath={snapshot.workspacePath}
           hasTarget={hasTarget}
+          hasWorkflow={hasWorkflow}
           busy={busy}
         />
       ) : null}
@@ -1101,6 +1333,15 @@ export default function Panel() {
                 Clear
               </Button>
             </Row>
+
+            <WorkflowSection
+              snapshot={snapshot}
+              selectedTemplateKey={selectedWorkflowTemplate}
+              objective={workflowObjective}
+              worktreeName={workflowWorktree}
+              wsKey={wsKey}
+              busy={busy}
+            />
 
             <Collapsible title="Markdown preview">
               <Code block>{markdown}</Code>

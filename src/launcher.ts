@@ -426,13 +426,28 @@ export function discoverLaunchProfiles(options: {
   const profiles: LaunchProfile[] = []
 
   const orcaConfigPath = resolveProjectFile('.orca/flutter-annotator.json', root, mainRepo, checkExists)
-  if (orcaConfigPath) {
-    profiles.push(...loadOrcaProfiles(orcaConfigPath, readText))
-  }
+  const orcaProfiles = orcaConfigPath ? loadOrcaProfiles(orcaConfigPath, readText) : []
+  profiles.push(...orcaProfiles)
+
+  // Inherit workspace preRun/preRunIfMissing from .orca/flutter-annotator.json onto VS Code
+  // profiles so freshly created git worktrees still run project setup (e.g. brand/codegen).
+  const sharedPreRunProfile = orcaProfiles.find((p) => Boolean(p.preRun))
 
   const vscodeLaunchPath = resolveProjectFile('.vscode/launch.json', root, mainRepo, checkExists)
   if (vscodeLaunchPath) {
-    profiles.push(...loadVsCodeLaunchProfiles(vscodeLaunchPath, readText))
+    const vscodeProfiles = loadVsCodeLaunchProfiles(vscodeLaunchPath, readText).map((profile) => {
+      if (!profile.preRun && sharedPreRunProfile?.preRun) {
+        return {
+          ...profile,
+          preRun: sharedPreRunProfile.preRun,
+          ...(sharedPreRunProfile.preRunIfMissing
+            ? { preRunIfMissing: sharedPreRunProfile.preRunIfMissing }
+            : {})
+        }
+      }
+      return profile
+    })
+    profiles.push(...vscodeProfiles)
   }
 
   profiles.push(DEFAULT_LAUNCH_PROFILE)

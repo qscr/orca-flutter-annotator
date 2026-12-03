@@ -281,3 +281,51 @@ test('detectTerminalLaunchFailure catches early fatal errors in flutter run outp
   assert.deepEqual(lines, ['Running pod install...', 'Running Xcode build...'])
   assert.equal(detectLaunchStage(lines), 'Running Xcode build…')
 })
+
+test('VS Code profiles inherit preRun and preRunIfMissing from .orca/flutter-annotator.json', () => {
+  const files: Record<string, string> = {
+    '/worktrees/feat/.orca/flutter-annotator.json': JSON.stringify({
+      name: 'Brand Prod',
+      preRun: '{dart} run tool/brand/prepare_brand.dart',
+      preRunIfMissing: 'build/brand/manifest.json',
+      flutterArgs: ['--dart-define=ENV=prod']
+    }),
+    '/worktrees/feat/.vscode/launch.json': JSON.stringify({
+      version: '0.2.0',
+      configurations: [
+        {
+          name: 'QA debug',
+          request: 'launch',
+          type: 'dart',
+          program: 'lib/main.dart',
+          flutterMode: 'debug',
+          toolArgs: ['--dart-define=ENABLE_QA_TOOLS=true']
+        }
+      ]
+    })
+  }
+  const existing = new Set(Object.keys(files))
+
+  const profiles = discoverLaunchProfiles({
+    workspacePath: '/worktrees/feat',
+    fileExists: (p) => existing.has(p),
+    readFile: (p) => files[p] ?? ''
+  })
+
+  const vscodeProfile = profiles.find((p) => p.source === 'vscode')
+  assert.ok(vscodeProfile)
+  assert.equal(vscodeProfile.preRun, '{dart} run tool/brand/prepare_brand.dart')
+  assert.equal(vscodeProfile.preRunIfMissing, 'build/brand/manifest.json')
+
+  const cmd = buildFlutterRunCommand({
+    workspacePath: '/worktrees/feat',
+    deviceId: 'iphone-18',
+    profile: vscodeProfile,
+    fileExists: (p) => existing.has(p),
+    readFile: (p) => files[p] ?? ''
+  })
+  assert.equal(
+    cmd,
+    'dart run tool/brand/prepare_brand.dart && flutter run -d iphone-18 -t lib/main.dart --dart-define=ENABLE_QA_TOOLS=true'
+  )
+})
