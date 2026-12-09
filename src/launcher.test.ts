@@ -4,6 +4,8 @@ import {
   detectLaunchStage,
   detectTerminalLaunchFailure,
   discoverLaunchProfiles,
+  ensureWorktreeIosSimulator,
+  filterDevicesForWorkspace,
   listAvailableDevices,
   parseJsonc,
   pickLaunchDevice,
@@ -327,5 +329,102 @@ test('VS Code profiles inherit preRun and preRunIfMissing from .orca/flutter-ann
   assert.equal(
     cmd,
     'dart run tool/brand/prepare_brand.dart && flutter run -d iphone-18 -t lib/main.dart --dart-define=ENABLE_QA_TOOLS=true'
+  )
+})
+
+test('filterDevicesForWorkspace hides template and foreign worktree clones, pinning own clone first', () => {
+  const all = [
+    { id: 'tpl-1', name: 'orca-base-template', platform: 'ios' as const, state: 'shutdown' as const },
+    { id: 'other-wt', name: 'orca-wt-YCLMOBI-397', platform: 'ios' as const, state: 'booted' as const },
+    { id: 'shared-1', name: 'iPhone 18 Pro', platform: 'ios' as const, state: 'booted' as const },
+    { id: 'own-wt', name: 'orca-wt-YCLMOBI-396', platform: 'ios' as const, state: 'shutdown' as const },
+    { id: 'emu-1', name: 'Pixel', platform: 'android' as const, state: 'booted' as const }
+  ]
+
+  const scoped = filterDevicesForWorkspace(all, {
+    workspacePath: '/wt/YCLMOBI-396'
+  })
+
+  assert.equal(scoped.worktreeDeviceId, 'own-wt')
+  assert.deepEqual(
+    scoped.devices.map((d) => d.id),
+    ['own-wt', 'shared-1', 'emu-1']
+  )
+})
+
+test('ensureWorktreeIosSimulator clones sealed orca-base-template, writes metadata and reuses on next call', async () => {
+  const files = new Map<string, string>([
+    ['/home/orca-plugins/workflow-view/sim-template.json', JSON.stringify({ udid: 'tpl-udid', name: 'orca-base-template' })],
+    ['/wt/YCLMOBI-396/.git', 'gitdir: /main-repo/.git/worktrees/YCLMOBI-396\n'],
+    ['/main-repo/.git', '']
+  ])
+  const clonedCalls: string[] = []
+  let devicesState: Array<{ udid: string; name: string; state: string; isAvailable: boolean }> = [
+    { udid: 'tpl-udid', name: 'orca-base-template', state: 'Shutdown', isAvailable: true }
+  ]
+
+  const run = async (cmd: string, args: string[]) => {
+    if (cmd === 'xcrun' && args[1] === 'list' && args[2] === 'devices') {
+      return { stdout: JSON.stringify({ devices: { ios: devicesState } }), stderr: '' }
+    }
+    if (cmd === 'xcrun' && args[1] === 'clone') {
+      clonedCalls.push(args.join(' '))
+      devicesState = [
+        ...devicesState,
+        { udid: 'clone-396', name: args[3], state: 'Shutdown', isAvailable: true }
+      ]
+      return { stdout: 'clone-396\n', stderr: '' }
+    }
+    return { stdout: '', stderr: '' }
+  }
+
+  const first = await ensureWorktreeIosSimulator({
+    workspacePath: '/wt/YCLMOBI-396',
+    homeDir: '/home',
+    run,
+    fileExists: (p) => files.has(p),
+    readFile: (p) => files.get(p) ?? '',
+    writeFile: (p, content) => {
+      files.set(p, content)
+    },
+    mkdir: () => undefined
+  })
+
+  assert.equal(first.id, 'clone-396')
+  assert.equal(first.name, 'orca-wt-YCLMOBI-396')
+  assert.equal(clonedCalls.length, 1)
+  assert.equal(clonedCalls[0], 'simctl clone tpl-udid orca-wt-YCLMOBI-396')
+  assert.ok(files.get('/wt/YCLMOBI-396/.orca/simulator.json')?.includes('"udid": "clone-396"'))
+  assert.ok(files.get('/main-repo/.git/info/exclude')?.includes('.orca/simulator.json'))
+
+  // Second call reuses the persisted UDID without cloning again.
+  const second = await ensureWorktreeIosSimulator({
+    workspacePath: '/wt/YCLMOBI-396',
+    homeDir: '/home',
+    run,
+    fileExists: (p) => files.has(p),
+    readFile: (p) => files.get(p) ?? '',
+    writeFile: (p, content) => {
+      files.set(p, content)
+    },
+    mkdir: () => undefined
+  })
+  assert.equal(second.id, 'clone-396')
+  assert.equal(clonedCalls.length, 1)
+
+  // Refuses cloning when the reference template is Booted.
+  devicesState = [{ udid: 'tpl-udid', name: 'orca-base-template', state: 'Booted', isAvailable: true }]
+  await assert.rejects(
+    () =>
+      ensureWorktreeIosSimulator({
+        workspacePath: '/wt/YCLMOBI-999',
+        homeDir: '/home',
+        run,
+        fileExists: (p) => files.has(p),
+        readFile: (p) => files.get(p) ?? '',
+        writeFile: () => undefined,
+        mkdir: () => undefined
+      }),
+    /orca-base-template.*Booted/
   )
 })

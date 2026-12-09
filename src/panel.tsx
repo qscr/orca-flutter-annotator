@@ -25,16 +25,18 @@ import {
   type PanelContext
 } from 'orca'
 import { formatFlutterFeedbackMarkdown, shortenFilePath } from './markdown'
-import type {
-  AnnotationIntent,
-  AnnotatorSnapshot,
-  DevicePlatform,
-  FlutterDevice,
-  LaunchProfile,
-  ParentWidgetCandidate,
-  WidgetAnnotation,
-  WidgetDraft,
-  WorkflowTemplateSummary
+import {
+  WORKTREE_ISOLATED_DEVICE_ID,
+  type AnnotationIntent,
+  type AnnotatorSnapshot,
+  type DevicePlatform,
+  type FlutterDevice,
+  type LaunchProfile,
+  type ParentWidgetCandidate,
+  type SimActionKind,
+  type WidgetAnnotation,
+  type WidgetDraft,
+  type WorkflowTemplateSummary
 } from './protocol'
 
 const DEFAULT_WORKSPACE_KEY = '__default__'
@@ -66,13 +68,14 @@ const snapshotAtom = atom<AnnotatorSnapshot>(EMPTY_SNAPSHOT)
 const manualUrlAtom = atom('manualVmUrl', '', { persist: 'workspace' })
 const selectedTargetAtom = atom('selectedTarget', '', { persist: 'workspace' })
 const selectedPlatformAtom = atom<DevicePlatform>('selectedPlatform', 'ios', { persist: 'workspace' })
-const selectedDeviceAtom = atom('selectedDevice', '', { persist: 'workspace' })
+const selectedDeviceAtom = atom('selectedDeviceV2', '', { persist: 'workspace' })
 const selectedProfileAtom = atom('selectedProfile', '', { persist: 'workspace' })
 const selectedWorkflowTemplateAtom = atom('selectedWorkflowTemplate', '', { persist: 'workspace' })
 const workflowObjectiveByWorkspaceAtom = atom<Record<string, string>>({})
 const workflowWorktreeByWorkspaceAtom = atom<Record<string, string>>({})
 const busyAtom = atom(false)
 const feedbackNoticeAtom = atom<string | null>(null)
+const confirmDeleteCloneAtom = atom(false)
 // Local synchronous text buffers scoped per worktree avoid IPC lag and cross-worktree leaks.
 const draftFeedbackByWorkspaceAtom = atom<Record<string, string | null>>({})
 const annotationFeedbacksByWorkspaceAtom = atom<Record<string, Record<string, string>>>({})
@@ -159,9 +162,39 @@ function currentDraftFeedback(wsKey: string): string {
   return read(snapshotAtom).draft?.feedback ?? ''
 }
 
-function syncSelectedDevice(devices: readonly FlutterDevice[], platform: DevicePlatform): void {
+function syncSelectedDevice(
+  devices: readonly FlutterDevice[],
+  platform: DevicePlatform,
+  worktreeDeviceId?: string | null,
+  hasWorkspacePath = false
+): void {
   const ofPlatform = devices.filter((d) => d.platform === platform)
   const current = read(selectedDeviceAtom)
+
+  if (platform === 'ios') {
+    const owned = worktreeDeviceId ? ofPlatform.find((d) => d.id === worktreeDeviceId) : undefined
+    const allowAutoClone = hasWorkspacePath && !owned
+    const validIds = new Set(ofPlatform.map((d) => d.id))
+    if (allowAutoClone) validIds.add(WORKTREE_ISOLATED_DEVICE_ID)
+
+    // If the worktree clone was just provisioned, promote selection from auto-clone placeholder to its real UDID.
+    if (owned && current === WORKTREE_ISOLATED_DEVICE_ID) {
+      set(selectedDeviceAtom, owned.id)
+      return
+    }
+    if (current && validIds.has(current)) {
+      return
+    }
+    if (owned) {
+      set(selectedDeviceAtom, owned.id)
+      return
+    }
+    if (allowAutoClone) {
+      set(selectedDeviceAtom, WORKTREE_ISOLATED_DEVICE_ID)
+      return
+    }
+  }
+
   if (ofPlatform.length === 0) {
     if (current) set(selectedDeviceAtom, '')
     return
@@ -252,7 +285,12 @@ function applySnapshot(next: AnnotatorSnapshot): void {
   } else if (!next.targets.some((t) => t.terminalId === currentTarget)) {
     set(selectedTargetAtom, next.targets[0].terminalId)
   }
-  syncSelectedDevice(next.devices, read(selectedPlatformAtom))
+  syncSelectedDevice(
+    next.devices,
+    read(selectedPlatformAtom),
+    next.worktreeDeviceId,
+    Boolean(next.workspacePath)
+  )
   syncSelectedProfile(next.launchProfiles)
   syncSelectedWorkflowTemplate(next.workflowTemplates)
 }
@@ -293,8 +331,11 @@ async function flutterControl(action: 'reload' | 'restart' | 'stop'): Promise<vo
   const next = await runAction(() => plugin.request('annotator.flutterControl', { action }))
   if (next) {
     applySnapshot(next)
-    if (action === 'reload') set(feedbackNoticeAtom, 'Hot Reload triggered')
-    if (action === 'restart') set(feedbackNoticeAtom, 'Hot Restart triggered')
+    if (!next.lastError) {
+      if (action === 'reload') set(feedbackNoticeAtom, 'Hot Reload triggered')
+      if (action === 'restart') set(feedbackNoticeAtom, 'Hot Restart triggered')
+      if (action === 'stop') set(feedbackNoticeAtom, 'Flutter app stopped')
+    }
   }
 }
 
@@ -302,6 +343,24 @@ async function openDeviceWindow(): Promise<void> {
   const result = await runAction(() => plugin.request('annotator.openDeviceWindow'))
   if (!result?.opened) {
     set(feedbackNoticeAtom, 'Could not open the emulator tab — make sure a device is running')
+  }
+}
+
+async function runSimAction(action: SimActionKind): Promise<void> {
+  set(confirmDeleteCloneAtom, false)
+  const next = await runAction(() => plugin.request('annotator.simAction', { action }))
+  if (next) {
+    applySnapshot(next)
+    if (!next.lastError) {
+      const notices: Record<SimActionKind, string> = {
+        templateInit: 'Reference simulator orca-base-template opened — sign in, then click Seal template',
+        templateSeal: 'Reference simulator sealed (Shutdown) and ready for cloning',
+        reopen: 'Worktree simulator reopened without rebuild',
+        finish: 'Simulator shut down (clone preserved) and global sim slot released',
+        deleteClone: 'Worktree simulator clone deleted'
+      }
+      set(feedbackNoticeAtom, notices[action])
+    }
   }
 }
 
@@ -660,7 +719,12 @@ function LaunchSection(props: {
           onChange={(value) => {
             const nextPlatform: DevicePlatform = value === 'android' ? 'android' : 'ios'
             set(selectedPlatformAtom, nextPlatform)
-            syncSelectedDevice(snapshot.devices, nextPlatform)
+            syncSelectedDevice(
+              snapshot.devices,
+              nextPlatform,
+              snapshot.worktreeDeviceId,
+              Boolean(snapshot.workspacePath)
+            )
           }}
         />
         <IconButton
@@ -673,22 +737,44 @@ function LaunchSection(props: {
         />
       </Row>
 
-      {platformDevices.length > 0 ? (
-        <Select
-          label="Device"
-          labelHidden
-          value={selectedDevice || platformDevices[0].id}
-          options={platformDevices.map((d) => ({
-            value: d.id,
-            label: d.state === 'booted' ? `${d.name} · booted` : d.name
-          }))}
-          onChange={(value) => set(selectedDeviceAtom, value)}
-        />
-      ) : (
-        <Text muted size="xs">
-          Loading devices or no {platform === 'ios' ? 'iOS Simulators' : 'Android Emulators'} available.
-        </Text>
-      )}
+      {(() => {
+        const ownedIos =
+          platform === 'ios' && snapshot.worktreeDeviceId
+            ? platformDevices.find((d) => d.id === snapshot.worktreeDeviceId)
+            : undefined
+        const deviceOptions = [
+          ...(platform === 'ios' && snapshot.workspacePath && !ownedIos
+            ? [{ value: WORKTREE_ISOLATED_DEVICE_ID, label: 'Isolated for this worktree (auto-clone)' }]
+            : []),
+          ...platformDevices.map((d) => {
+            const isOwned = platform === 'ios' && d.id === snapshot.worktreeDeviceId
+            const baseName = isOwned ? `Isolated (${d.name})` : d.name
+            return {
+              value: d.id,
+              label: d.state === 'booted' ? `${baseName} · booted` : baseName
+            }
+          })
+        ]
+        if (deviceOptions.length === 0) {
+          return (
+            <Text muted size="xs">
+              Loading devices or no {platform === 'ios' ? 'iOS Simulators' : 'Android Emulators'} available.
+            </Text>
+          )
+        }
+        const effectiveValue = deviceOptions.some((o) => o.value === selectedDevice)
+          ? selectedDevice
+          : deviceOptions[0].value
+        return (
+          <Select
+            label="Device"
+            labelHidden
+            value={effectiveValue}
+            options={deviceOptions}
+            onChange={(value) => set(selectedDeviceAtom, value)}
+          />
+        )
+      })()}
 
       {profiles.length > 1 ? (
         <Select
@@ -713,7 +799,7 @@ function LaunchSection(props: {
         >
           {platform === 'ios' ? 'Launch iOS' : 'Launch Android'}
         </Button>
-        {snapshot.flutterTerminalId ? (
+        {snapshot.flutterTerminalId || snapshot.canControlFlutter || snapshot.canHotReload ? (
           <Button
             variant="outline"
             size="sm"
@@ -725,7 +811,7 @@ function LaunchSection(props: {
             Reload
           </Button>
         ) : null}
-        {snapshot.flutterTerminalId ? (
+        {snapshot.flutterTerminalId || snapshot.canControlFlutter ? (
           <Button
             variant="outline"
             size="sm"
@@ -737,7 +823,7 @@ function LaunchSection(props: {
             Restart
           </Button>
         ) : null}
-        {snapshot.flutterTerminalId ? (
+        {snapshot.flutterTerminalId || snapshot.canControlFlutter ? (
           <Button
             variant="ghost"
             size="sm"
@@ -765,7 +851,7 @@ function LaunchSection(props: {
         <CodeView code={snapshot.launchLogs.join('\n')} label="flutter run output" maxHeight="sm" wrap />
       ) : null}
 
-      {!snapshot.launching && (snapshot.launchLogs.length > 0 || snapshot.flutterTerminalId) ? (
+      {!snapshot.launching && (snapshot.launchLogs.length > 0 || snapshot.flutterTerminalId || snapshot.hasLogSource) ? (
         <Collapsible
           title={snapshot.lastError ? 'flutter run console (error logs)' : 'flutter run console'}
           defaultOpen={Boolean(snapshot.lastError)}
@@ -777,7 +863,7 @@ function LaunchSection(props: {
                   Copy logs
                 </Button>
               ) : null}
-              {snapshot.flutterTerminalId ? (
+              {snapshot.flutterTerminalId || snapshot.hasLogSource ? (
                 <Button size="xs" variant="ghost" icon="refresh" disabled={busy} onPress={() => void refreshLogs()}>
                   Refresh logs
                 </Button>
@@ -810,7 +896,7 @@ function LaunchSection(props: {
           >
             Emulator tab
           </Button>
-          {snapshot.flutterTerminalId ? (
+          {snapshot.flutterTerminalId || snapshot.canControlFlutter || snapshot.canHotReload || snapshot.status === 'connected' ? (
             <Button
               variant="outline"
               size="sm"
@@ -822,7 +908,7 @@ function LaunchSection(props: {
               Reload
             </Button>
           ) : null}
-          {snapshot.flutterTerminalId ? (
+          {snapshot.flutterTerminalId || snapshot.canControlFlutter ? (
             <Button
               variant="outline"
               size="sm"
@@ -834,7 +920,7 @@ function LaunchSection(props: {
               Restart
             </Button>
           ) : null}
-          {snapshot.flutterTerminalId ? (
+          {snapshot.flutterTerminalId || snapshot.canControlFlutter ? (
             <Button
               variant="ghost"
               size="sm"
@@ -849,7 +935,7 @@ function LaunchSection(props: {
           ) : null}
         </Row>
 
-        {snapshot.launchLogs.length > 0 || snapshot.flutterTerminalId ? (
+        {snapshot.launchLogs.length > 0 || snapshot.flutterTerminalId || snapshot.hasLogSource ? (
           <Collapsible title="flutter run console" defaultOpen={false}>
             <Stack gap="xs">
               <Row justify="end" gap="xs">
@@ -1136,6 +1222,185 @@ function WorkflowSection(props: {
   )
 }
 
+function SimulatorToolsSection({
+  snapshot,
+  busy,
+  confirmDelete
+}: {
+  snapshot: AnnotatorSnapshot
+  busy: boolean
+  confirmDelete: boolean
+}) {
+  const tpl = snapshot.simTemplate
+  const pools = snapshot.slotPools ?? []
+  const worktreeDevice = snapshot.worktreeDeviceId
+    ? snapshot.devices.find((d) => d.id === snapshot.worktreeDeviceId) ?? null
+    : null
+  const activeHolders = pools.flatMap((p) =>
+    p.holders.map((h) => `${p.pool}: ${h.ownerName}`)
+  )
+  const queueSummary =
+    pools.length > 0
+      ? pools.map((p) => `${p.pool} ${p.used}/${p.limit}`).join(' · ')
+      : 'sim 0/1 · test 0/2 · analyze 0/2'
+
+  const tplTone = tpl?.state === 'shutdown' ? 'success' : tpl?.state === 'booted' ? 'warning' : 'neutral'
+  const tplLabel =
+    tpl?.state === 'shutdown'
+      ? 'Template ready'
+      : tpl?.state === 'booted'
+        ? 'Template open (seal to clone)'
+        : 'No template yet'
+
+  return (
+    <Collapsible
+      title="Worktree simulator & queue"
+      description={queueSummary}
+      defaultOpen={tpl?.state === 'booted' || activeHolders.length > 0}
+    >
+      <Stack gap="sm">
+        <Row justify="between" align="center" wrap gap="xs">
+          <Text size="xs" muted>
+            Reference template (orca-base-template)
+          </Text>
+          <Badge tone={tplTone}>{tplLabel}</Badge>
+        </Row>
+
+        <Row gap="xs" wrap>
+          {tpl?.state === 'missing' || !tpl ? (
+            <Button
+              size="sm"
+              variant="solid"
+              tone="accent"
+              icon="layers"
+              disabled={busy}
+              onPress={() => void runSimAction('templateInit')}
+            >
+              Create template
+            </Button>
+          ) : tpl.state === 'booted' ? (
+            <Button
+              size="sm"
+              variant="solid"
+              tone="accent"
+              icon="check"
+              disabled={busy}
+              onPress={() => void runSimAction('templateSeal')}
+            >
+              Seal template (Shutdown)
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              variant="outline"
+              icon="play"
+              disabled={busy}
+              tooltip="Open orca-base-template to update login or permissions, then seal it again"
+              onPress={() => void runSimAction('templateInit')}
+            >
+              Edit template
+            </Button>
+          )}
+          <Button
+            size="sm"
+            variant="ghost"
+            icon="refresh"
+            disabled={busy}
+            tooltip="Refresh simulator template & slot queue"
+            onPress={() => void refreshDevices()}
+          >
+            Refresh
+          </Button>
+        </Row>
+
+        {worktreeDevice ? (
+          <Stack gap="xs">
+            <Separator />
+            <Row justify="between" align="center" wrap gap="xs">
+              <Text size="xs" muted>
+                Worktree clone: {worktreeDevice.name}
+              </Text>
+              <Badge tone={worktreeDevice.state === 'booted' ? 'success' : 'neutral'}>
+                {worktreeDevice.state}
+              </Badge>
+            </Row>
+            <Row gap="xs" wrap>
+              <Button
+                size="sm"
+                variant="outline"
+                icon="play"
+                disabled={busy}
+                tooltip="Boot clone and launch already-installed app without Xcode rebuild"
+                onPress={() => void runSimAction('reopen')}
+              >
+                Reopen app
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                icon="stop"
+                disabled={busy}
+                tooltip="Shut down clone (keeps installed app) and release global sim slot"
+                onPress={() => void runSimAction('finish')}
+              >
+                Shutdown & free slot
+              </Button>
+              {!confirmDelete ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  tone="danger"
+                  icon="trash"
+                  disabled={busy}
+                  onPress={() => set(confirmDeleteCloneAtom, true)}
+                >
+                  Delete clone
+                </Button>
+              ) : (
+                <Row gap="xs">
+                  <Button
+                    size="sm"
+                    variant="solid"
+                    tone="danger"
+                    disabled={busy}
+                    onPress={() => void runSimAction('deleteClone')}
+                  >
+                    Confirm delete
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={busy}
+                    onPress={() => set(confirmDeleteCloneAtom, false)}
+                  >
+                    Cancel
+                  </Button>
+                </Row>
+              )}
+            </Row>
+          </Stack>
+        ) : null}
+
+        <Separator />
+        <Stack gap="xs">
+          <Text size="xs" muted>
+            Machine slot queue: {queueSummary}
+          </Text>
+          {activeHolders.length > 0 ? (
+            <Text size="xs" tone="warning">
+              Active: {activeHolders.join(' · ')}
+            </Text>
+          ) : (
+            <Text size="xs" muted>
+              All machine slots are free.
+            </Text>
+          )}
+        </Stack>
+      </Stack>
+    </Collapsible>
+  )
+}
+
 export default function Panel() {
   const snapshot = read(snapshotAtom)
   const manualUrl = read(manualUrlAtom)
@@ -1145,6 +1410,7 @@ export default function Panel() {
   const selectedProfile = read(selectedProfileAtom)
   const selectedWorkflowTemplate = read(selectedWorkflowTemplateAtom)
   const busy = read(busyAtom)
+  const confirmDeleteClone = read(confirmDeleteCloneAtom)
   const notice = read(feedbackNoticeAtom)
   const wsKey = workspaceKeyOf(snapshot.workspaceId)
   const draftFeedback = read(draftFeedbackByWorkspaceAtom)[wsKey] ?? null
@@ -1222,6 +1488,8 @@ export default function Panel() {
         selectedProfile={selectedProfile}
         busy={busy}
       />
+
+      <SimulatorToolsSection snapshot={snapshot} busy={busy} confirmDelete={confirmDeleteClone} />
 
       {snapshot.draft ? (
         <DraftCard

@@ -6,7 +6,8 @@ Tap any widget directly on the simulator, pick the right parent widget in the tr
 
 ## Features
 
-- **One-click iOS & Android launch** — Boots the selected simulator/emulator, opens Orca's embedded emulator tab in the current worktree, streams `flutter run` progress/logs, and auto-connects to Dart VM Service.
+- **One-click iOS & Android launch + per-worktree simulator isolation** — Each git worktree gets its own isolated iOS Simulator clone (`orca-wt-<worktree>` stored in `.orca/simulator.json`) cloned from a shared `orca-base-template`, so parallel worktrees never overwrite each other's builds.
+- **Built-in team simulator tools & machine slot queue** — Automatically installs portable `worktree-sim.sh` and `machine-slot.sh` scripts (`~/orca-plugins/workflow-view/scripts/`), provides sidebar controls for creating/sealing the reference template (`orca-base-template`), fast `Reopen app` without Xcode rebuild, `Shutdown & free slot` (preserves clone with 0 RAM/CPU), APFS copy-on-write `ios/Pods` caching, and a live view of global machine slots (`sim` / `test` / `analyze`).
 - **Zero-config + flexible launch profiles**:
   - Works out of the box with plain `flutter run` and auto-detects **FVM** (`.fvm/flutter_sdk`, `.fvmrc` + `$FVM_CACHE_PATH` / `~/fvm/versions/<version>`, or `fvm` in `PATH`) — including fresh git worktrees.
   - Automatically imports Dart/Flutter configurations from **`.vscode/launch.json`** (with JSONC comment and trailing-comma support).
@@ -15,16 +16,37 @@ Tap any widget directly on the simulator, pick the right parent widget in the tr
 - **Hot Reload / Hot Restart / Stop** — Control the running `flutter run` session right from the sidebar.
 - **Structured Markdown output** — Includes widget name, intent (`change` / `question`), workspace-relative `file:line:column`, widget tree path, text preview, and your comment.
 
-## Installation
+## Installation (for teammates)
 
 1. Enable plugins in Orca (**Settings → Plugins → Turn on plugins**).
-2. Clone this repository and load it into Orca:
+2. Install directly from Git (recommended for teammates):
    ```bash
-   git clone https://github.com/<your-username>/orca-flutter-annotator.git
+   orca plugin install <git-url-of-orca-flutter-annotator>
+   # Confirm the requested capabilities with the fingerprint printed by Orca:
+   orca plugin enable flutter-annotator --approve <fingerprint>
+   # Later updates:
+   orca plugin update
+   ```
+   Or load a local clone for development:
+   ```bash
+   git clone <git-url-of-orca-flutter-annotator>
    orca plugin dev load /path/to/orca-flutter-annotator --json
    ```
-   On first load, Orca prints the requested capabilities (`storage:own`, `workspace:read`, `terminal:read`, `terminal:send`, `agent:read`) and an approval command (`--approve <fingerprint>`). Run it to approve.
 3. Open **Flutter Annotator** from the right sidebar (or run `orca plugin open local.flutter-annotator --panel flutter-annotator`).
+
+### First-time iOS Reference Simulator Setup (optional, recommended)
+
+To avoid signing in and re-granting iOS permissions in every new git worktree:
+1. Open the **Worktree simulator & queue** section in the **Flutter Annotator** sidebar and click **Create template**.
+2. Sign in to the app / configure permissions on `orca-base-template`.
+3. Click **Seal template (Shutdown)** — every new worktree will instantly clone this ready state.
+
+### Machine Slot Queue (running 10–20 worktrees in parallel)
+
+On activation, the plugin syncs `worktree-sim.sh` and `machine-slot.sh` into `~/orca-plugins/workflow-view/scripts/`. Default machine-wide concurrency limits (override via env vars):
+- `ORCA_SIM_SLOTS=1` — active iOS simulator / Xcode builds
+- `ORCA_TEST_SLOTS=2` — parallel `flutter test --concurrency=2` runs
+- `ORCA_ANALYZE_SLOTS=2` — parallel `flutter analyze` runs
 
 ## Usage
 

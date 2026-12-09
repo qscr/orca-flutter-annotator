@@ -8,6 +8,8 @@ export type DevicePlatform = 'ios' | 'android'
 
 export type LaunchProfileSource = 'default' | 'orca' | 'vscode'
 
+export const WORKTREE_ISOLATED_DEVICE_ID = '__worktree_isolated__'
+
 export interface FlutterDevice {
   id: string
   name: string
@@ -78,6 +80,29 @@ export interface WorkflowTemplateSummary {
   missingWorkers: string[]
 }
 
+export type SimActionKind = 'templateInit' | 'templateSeal' | 'reopen' | 'finish' | 'deleteClone'
+
+export interface SimTemplateInfo {
+  state: 'missing' | 'booted' | 'shutdown'
+  udid: string | null
+}
+
+export interface MachineSlotEntry {
+  pool: string
+  slot: number
+  owner: string
+  ownerName: string
+  mode: string
+  acquiredAt?: string
+}
+
+export interface MachineSlotPoolSummary {
+  pool: 'sim' | 'test' | 'analyze'
+  limit: number
+  used: number
+  holders: MachineSlotEntry[]
+}
+
 export interface AnnotatorSnapshot {
   status: ConnectionStatus
   vmServiceUrl: string
@@ -87,7 +112,13 @@ export interface AnnotatorSnapshot {
   launchMessage: string | null
   launchLogs: string[]
   activeDevice: FlutterDevice | null
+  worktreeDeviceId?: string | null
+  simTemplate?: SimTemplateInfo
+  slotPools?: MachineSlotPoolSummary[]
   flutterTerminalId: string | null
+  canControlFlutter?: boolean
+  canHotReload?: boolean
+  hasLogSource?: boolean
   lastError: string | null
   draft: WidgetDraft | null
   annotations: WidgetAnnotation[]
@@ -114,6 +145,7 @@ declare module 'orca' {
       output: AnnotatorSnapshot
     }
     'annotator.openDeviceWindow': { output: { opened: boolean } }
+    'annotator.simAction': { input: { action: SimActionKind }; output: AnnotatorSnapshot }
     'annotator.refreshLogs': { output: AnnotatorSnapshot }
     'annotator.copyLogs': { output: { copied: boolean; length: number } }
     'annotator.discover': { output: AnnotatorSnapshot }

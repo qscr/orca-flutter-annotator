@@ -608,3 +608,272 @@ test('worker discovers Workflow templates and sends annotations via prefill and 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
+
+test('worker discovers VM Service URL from worktree .orca/sim-evidence/flutter.log when sim-app PID is alive', async () => {
+  const files = new Map<string, string>([
+    ['/worktrees/wt-sim/.orca/sim-app.pid', '43950\n'],
+    [
+      '/worktrees/wt-sim/.orca/sim-evidence/flutter.log',
+      'Launching lib/main.dart...\nA Dart VM Service on sim is available at: http://127.0.0.1:61555/abc123=/\n'
+    ]
+  ])
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'ws-sim',
+        branch: 'main',
+        displayName: 'wt-sim',
+        terminals: []
+      },
+      'workspace.list': {
+        workspaces: [
+          { id: 'ws-sim', kind: 'worktree', name: 'wt-sim', path: '/worktrees/wt-sim', branch: 'main', hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'agents.list': { agents: [] },
+      'statusBar.update': { ok: true }
+    }
+  })
+
+  const activator = createWorkerActivator({
+    createSocket: () => new StubVmSocket(),
+    fileExists: (p) => files.has(p),
+    readFile: (p) => files.get(p) ?? '',
+    isProcessAlive: (pid) => pid === 43950
+  })
+
+  const worker = await mountWorker({ default: activator }, { host })
+  const discovered = (await worker.request('annotator.discover')) as AnnotatorSnapshot
+  assert.equal(discovered.status, 'connected')
+  assert.equal(discovered.vmServiceUrl, 'ws://127.0.0.1:61555/abc123=/ws')
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('worker ignores stale .orca/sim-evidence/flutter.log when sim-app PID is dead', async () => {
+  const files = new Map<string, string>([
+    ['/worktrees/wt-dead/.orca/sim-app.pid', '99999\n'],
+    [
+      '/worktrees/wt-dead/.orca/sim-evidence/flutter.log',
+      'A Dart VM Service on sim is available at: http://127.0.0.1:61555/stale=/\n'
+    ]
+  ])
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'ws-dead',
+        branch: 'main',
+        displayName: 'wt-dead',
+        terminals: []
+      },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'ws-dead',
+            kind: 'worktree',
+            name: 'wt-dead',
+            path: '/worktrees/wt-dead',
+            branch: 'main',
+            hostId: 'local'
+          }
+        ],
+        truncated: false
+      },
+      'agents.list': { agents: [] },
+      'statusBar.update': { ok: true }
+    }
+  })
+
+  const activator = createWorkerActivator({
+    createSocket: () => new StubVmSocket(),
+    fileExists: (p) => files.has(p),
+    readFile: (p) => files.get(p) ?? '',
+    isProcessAlive: () => false
+  })
+
+  const worker = await mountWorker({ default: activator }, { host })
+  const discovered = (await worker.request('annotator.discover')) as AnnotatorSnapshot
+  assert.equal(discovered.status, 'disconnected')
+  assert.equal(discovered.vmServiceUrl, '')
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('worker controls background flutter run via SIGUSR1/SIGUSR2/SIGTERM and reads sim flutter.log', async () => {
+  const sentSignals: Array<{ pid: number; signal: NodeJS.Signals }> = []
+  const alivePids = new Set<number>([50101, 50100])
+  const files = new Map<string, string>([
+    ['/worktrees/wt-ctl/.orca/sim-flutter.pid', '50101\n'],
+    ['/worktrees/wt-ctl/.orca/sim-app.pid', '50100\n'],
+    [
+      '/worktrees/wt-ctl/.orca/sim-evidence/flutter.log',
+      'Launching lib/main.dart...\nA Dart VM Service on sim is available at: http://127.0.0.1:61555/ctl=/\n'
+    ]
+  ])
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'ws-ctl',
+        branch: 'main',
+        displayName: 'wt-ctl',
+        terminals: []
+      },
+      'workspace.list': {
+        workspaces: [
+          { id: 'ws-ctl', kind: 'worktree', name: 'wt-ctl', path: '/worktrees/wt-ctl', branch: 'main', hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'agents.list': { agents: [] },
+      'statusBar.update': { ok: true }
+    }
+  })
+
+  const activator = createWorkerActivator({
+    createSocket: () => new StubVmSocket(),
+    fileExists: (p) => files.has(p),
+    readFile: (p) => files.get(p) ?? '',
+    isProcessAlive: (pid) => alivePids.has(pid),
+    sendSignal: (pid, signal) => {
+      sentSignals.push({ pid, signal })
+      if (signal === 'SIGTERM') alivePids.delete(pid)
+      return true
+    }
+  })
+
+  const worker = await mountWorker({ default: activator }, { host })
+  const discovered = (await worker.request('annotator.discover')) as AnnotatorSnapshot
+  assert.equal(discovered.status, 'connected')
+  assert.equal(discovered.canControlFlutter, true)
+  assert.equal(discovered.canHotReload, true)
+  assert.equal(discovered.hasLogSource, true)
+  assert.equal(discovered.launchLogs.length > 0, true)
+
+  const reloaded = (await worker.request('annotator.flutterControl', { action: 'reload' })) as AnnotatorSnapshot
+  assert.equal(reloaded.lastError, null)
+  assert.deepEqual(sentSignals.at(-1), { pid: 50101, signal: 'SIGUSR1' })
+
+  const restarted = (await worker.request('annotator.flutterControl', { action: 'restart' })) as AnnotatorSnapshot
+  assert.equal(restarted.lastError, null)
+  assert.deepEqual(sentSignals.at(-1), { pid: 50101, signal: 'SIGUSR2' })
+
+  const stopped = (await worker.request('annotator.flutterControl', { action: 'stop' })) as AnnotatorSnapshot
+  assert.equal(stopped.status, 'disconnected')
+  assert.equal(stopped.canControlFlutter, false)
+  assert.equal(
+    sentSignals.some((s) => s.pid === 50101 && s.signal === 'SIGTERM'),
+    true
+  )
+  assert.equal(
+    sentSignals.some((s) => s.pid === 50100 && s.signal === 'SIGTERM'),
+    true
+  )
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('worker isolates iOS simulators per worktree so parallel launches never overwrite each other', async () => {
+  let activeWs: 'ws-a' | 'ws-b' = 'ws-a'
+  const createdCommands: Record<string, string> = {}
+  const attached: string[] = []
+  const files = new Map<string, string>()
+  let simDevices: Array<{ udid: string; name: string; state: string; isAvailable: boolean }> = [
+    { udid: 'tpl-1', name: 'orca-base-template', state: 'Shutdown', isAvailable: true },
+    { udid: 'shared-1', name: 'iPhone 18 Pro', state: 'Booted', isAvailable: true }
+  ]
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': () => ({
+        workspaceId: activeWs,
+        branch: activeWs === 'ws-a' ? 'YCLMOBI-396' : 'YCLMOBI-397',
+        displayName: activeWs === 'ws-a' ? 'YCLMOBI-396' : 'YCLMOBI-397',
+        terminals: []
+      }),
+      'workspace.list': {
+        workspaces: [
+          { id: 'ws-a', kind: 'worktree', name: 'YCLMOBI-396', path: '/wt/YCLMOBI-396', branch: 'YCLMOBI-396', hostId: 'local' },
+          { id: 'ws-b', kind: 'worktree', name: 'YCLMOBI-397', path: '/wt/YCLMOBI-397', branch: 'YCLMOBI-397', hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'agents.list': { agents: [] },
+      'terminal.create': (params: { workspaceId: string; command?: string }) => {
+        createdCommands[params.workspaceId] = params.command ?? ''
+        return { terminalId: `term-${params.workspaceId}` }
+      },
+      'terminal.read': { lines: [], truncated: false },
+      'statusBar.update': { ok: true }
+    }
+  })
+
+  const activator = createWorkerActivator({
+    pollIntervalMs: 5000,
+    maxPollAttempts: 1,
+    fileExists: (p) => files.has(p),
+    readFile: (p) => files.get(p) ?? '',
+    writeFile: (p, c) => {
+      files.set(p, c)
+    },
+    mkdir: () => undefined,
+    runCommand: async (cmd, args) => {
+      if (cmd === 'xcrun' && args[1] === 'list' && args[2] === 'devices') {
+        return { stdout: JSON.stringify({ devices: { ios: simDevices } }), stderr: '' }
+      }
+      if (cmd === 'xcrun' && args[1] === 'clone') {
+        const udid = args[3] === 'orca-wt-YCLMOBI-396' ? 'sim-396' : 'sim-397'
+        simDevices = [...simDevices, { udid, name: args[3], state: 'Shutdown', isAvailable: true }]
+        return { stdout: `${udid}\n`, stderr: '' }
+      }
+      if (cmd === 'xcrun' && args[1] === 'boot') {
+        simDevices = simDevices.map((d) => (d.udid === args[2] ? { ...d, state: 'Booted' } : d))
+        return { stdout: '', stderr: '' }
+      }
+      if (args[0] === 'emulator' && args[1] === 'devices') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: simDevices.map((d) => ({
+              backend: 'ios',
+              id: d.udid,
+              name: d.name,
+              state: d.state.toLowerCase(),
+              isAvailable: true
+            }))
+          }),
+          stderr: ''
+        }
+      }
+      if (args[0] === 'emulator' && args[1] === 'attach') {
+        attached.push(args.join(' '))
+        return { stdout: '{"ok":true}', stderr: '' }
+      }
+      return { stdout: '', stderr: '' }
+    }
+  })
+
+  const worker = await mountWorker({ default: activator }, { host })
+
+  activeWs = 'ws-a'
+  const launchA = (await worker.request('annotator.launch', { platform: 'ios' })) as AnnotatorSnapshot
+  assert.equal(launchA.activeDevice?.id, 'sim-396')
+  assert.equal(createdCommands['ws-a'].includes('-d sim-396'), true)
+  assert.equal(launchA.worktreeDeviceId, 'sim-396')
+  assert.equal(launchA.devices.some((d) => d.id === 'tpl-1'), false)
+
+  activeWs = 'ws-b'
+  const launchB = (await worker.request('annotator.launch', { platform: 'ios' })) as AnnotatorSnapshot
+  assert.equal(launchB.activeDevice?.id, 'sim-397')
+  assert.equal(createdCommands['ws-b'].includes('-d sim-397'), true)
+  assert.equal(launchB.worktreeDeviceId, 'sim-397')
+  assert.equal(launchB.devices.some((d) => d.id === 'sim-396'), false, 'worktree B must not see worktree A clone')
+
+  assert.equal(attached.some((a) => a.includes('sim-396') && a.includes('path:/wt/YCLMOBI-396')), true)
+  assert.equal(attached.some((a) => a.includes('sim-397') && a.includes('path:/wt/YCLMOBI-397')), true)
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})

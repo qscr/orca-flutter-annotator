@@ -321,6 +321,12 @@ export class VmServiceInspectorClient {
     return this.inspecting
   }
 
+  async hotReload(): Promise<void> {
+    const isolateId = this.requireIsolateId()
+    await this.callRpc('reloadSources', { isolateId }).catch(() => undefined)
+    await this.callRpc('ext.flutter.reassemble', { isolateId })
+  }
+
   async fetchSelectedWidget(fallbackLocation?: WidgetLocation): Promise<SelectedWidgetInfo | null> {
     const isolateId = this.requireIsolateId()
     try {

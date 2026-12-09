@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "flutter-annotator",
   "name": "Flutter Annotator",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Annotate Flutter widgets directly from iOS Simulator or Android Emulator via Dart VM Service and send structured feedback to your agent.",
   "engines": {
     "orca": ">=1.4.248"

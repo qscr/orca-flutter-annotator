@@ -1,4 +1,6 @@
 import { spawnSync } from 'node:child_process'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
   buildFlutterRunCommand,
@@ -7,26 +9,38 @@ import {
   detectLaunchStage,
   detectTerminalLaunchFailure,
   discoverLaunchProfiles,
+  ensureWorktreeIosSimulator,
+  filterDevicesForWorkspace,
   listAvailableDevices,
   openOrcaEmulatorTab,
   pickLaunchDevice,
   prepareDeviceForLaunch,
+  readWorktreeSimulatorMeta,
   stripAnsiLines,
+  worktreeSimulatorName,
   type CommandRunner
 } from './launcher'
 import { formatFlutterFeedbackMarkdown } from './markdown'
-import type {
-  AgentTarget,
-  AnnotationIntent,
-  AnnotatorSnapshot,
-  ConnectionStatus,
-  DevicePlatform,
-  FlutterDevice,
-  LaunchProfile,
-  WidgetAnnotation,
-  WidgetDraft,
-  WorkflowTemplateSummary
+import {
+  WORKTREE_ISOLATED_DEVICE_ID,
+  type AgentTarget,
+  type AnnotationIntent,
+  type AnnotatorSnapshot,
+  type ConnectionStatus,
+  type DevicePlatform,
+  type FlutterDevice,
+  type LaunchProfile,
+  type SimActionKind,
+  type WidgetAnnotation,
+  type WidgetDraft,
+  type WorkflowTemplateSummary
 } from './protocol'
+import {
+  readMachineSlotQueue,
+  resolveSimTemplateInfo,
+  runWorktreeSimAction,
+  syncBundledSimScripts
+} from './sim_tools'
 import {
   extractVmServiceUriFromTerminal,
   normalizeVmServiceUri,
@@ -54,7 +68,13 @@ export interface WorkerRuntimeOptions {
   runCommand?: CommandRunner
   fileExists?: (path: string) => boolean
   readFile?: (path: string) => string
+  writeFile?: (path: string, content: string) => void
+  mkdir?: (path: string) => void
+  isProcessAlive?: (pid: number) => boolean
+  sendSignal?: (pid: number, signal: NodeJS.Signals) => boolean
   workflowClient?: WorkflowClient
+  homeDir?: string
+  syncScripts?: boolean
   pollIntervalMs?: number
   maxPollAttempts?: number
 }
@@ -183,9 +203,118 @@ function disposeSession(session: WorkspaceSession): void {
   session.client.disconnect(false)
 }
 
+function defaultIsProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'EPERM'
+  }
+}
+
+function defaultSendSignal(pid: number, signal: NodeJS.Signals): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, signal)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function readAlivePid(options: {
+  pidPath: string
+  fileExists: (path: string) => boolean
+  readFile: (path: string) => string
+  isProcessAlive: (pid: number) => boolean
+}): number | null {
+  if (!options.fileExists(options.pidPath)) return null
+  try {
+    const pid = Number.parseInt(options.readFile(options.pidPath).trim(), 10)
+    if (!Number.isInteger(pid) || pid <= 0 || !options.isProcessAlive(pid)) {
+      return null
+    }
+    return pid
+  } catch {
+    return null
+  }
+}
+
+interface SimControlTargets {
+  signalPid: number | null
+  appPid: number | null
+}
+
+function resolveSimControlTargets(options: {
+  workspacePath: string | null
+  fileExists: (path: string) => boolean
+  readFile: (path: string) => string
+  isProcessAlive: (pid: number) => boolean
+}): SimControlTargets {
+  if (!options.workspacePath) return { signalPid: null, appPid: null }
+  const signalPid = readAlivePid({
+    pidPath: join(options.workspacePath, '.orca', 'sim-flutter.pid'),
+    fileExists: options.fileExists,
+    readFile: options.readFile,
+    isProcessAlive: options.isProcessAlive
+  })
+  const appPid = readAlivePid({
+    pidPath: join(options.workspacePath, '.orca', 'sim-app.pid'),
+    fileExists: options.fileExists,
+    readFile: options.readFile,
+    isProcessAlive: options.isProcessAlive
+  })
+  return { signalPid, appPid }
+}
+
+function readSimLogLines(options: {
+  workspacePath: string | null
+  fileExists: (path: string) => boolean
+  readFile: (path: string) => string
+  maxLines?: number
+}): string[] {
+  if (!options.workspacePath) return []
+  const logPath = join(options.workspacePath, '.orca', 'sim-evidence', 'flutter.log')
+  if (!options.fileExists(logPath)) return []
+  try {
+    return stripAnsiLines(options.readFile(logPath), options.maxLines ?? 100)
+  } catch {
+    return []
+  }
+}
+
+function discoverVmServiceFromSimLog(options: {
+  workspacePath: string | null
+  fileExists: (path: string) => boolean
+  readFile: (path: string) => string
+  isProcessAlive: (pid: number) => boolean
+}): string | null {
+  if (!options.workspacePath) return null
+  const logPath = join(options.workspacePath, '.orca', 'sim-evidence', 'flutter.log')
+  if (!options.fileExists(logPath)) return null
+
+  const flutterPidPath = join(options.workspacePath, '.orca', 'sim-flutter.pid')
+  const appPidPath = join(options.workspacePath, '.orca', 'sim-app.pid')
+  if (options.fileExists(flutterPidPath) || options.fileExists(appPidPath)) {
+    const targets = resolveSimControlTargets(options)
+    if (!targets.signalPid && !targets.appPid) {
+      return null
+    }
+  }
+
+  try {
+    return extractVmServiceUriFromTerminal(options.readFile(logPath))
+  } catch {
+    return null
+  }
+}
+
 export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
   const copyClipboard = options.copyToClipboard ?? defaultCopyToClipboard
   const runCommand = options.runCommand ?? defaultCommandRunner
+  const isProcessAlive = options.isProcessAlive ?? defaultIsProcessAlive
+  const sendSignal = options.sendSignal ?? defaultSendSignal
   const workflowClient =
     options.workflowClient ??
     (process.env.NODE_TEST_CONTEXT
@@ -288,7 +417,39 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
       return session.initPromise
     }
 
+    function resolveScopedDevices(session: WorkspaceSession): { devices: FlutterDevice[]; worktreeDeviceId: string | null } {
+      const checkFile = runtimeFileExists ?? existsSync
+      const loadFile = runtimeReadFile ?? ((filePath: string) => readFileSync(filePath, 'utf8'))
+      const ownedMeta = readWorktreeSimulatorMeta(session.workspacePath, checkFile, loadFile)
+      return filterDevicesForWorkspace(devices, {
+        workspacePath: session.workspacePath,
+        ownedUdid: ownedMeta?.udid ?? null
+      })
+    }
+
     function buildSnapshot(session: WorkspaceSession): AnnotatorSnapshot {
+      const checkFile = runtimeFileExists ?? existsSync
+      const loadFile = runtimeReadFile ?? ((filePath: string) => readFileSync(filePath, 'utf8'))
+      const targets = resolveSimControlTargets({
+        workspacePath: session.workspacePath,
+        fileExists: checkFile,
+        readFile: loadFile,
+        isProcessAlive
+      })
+      const canControlFlutter = Boolean(session.flutterTerminalId || targets.signalPid || targets.appPid)
+      const canHotReload = Boolean(canControlFlutter || session.client.isConnected)
+      const hasLogSource = Boolean(
+        session.flutterTerminalId ||
+          (session.workspacePath && checkFile(join(session.workspacePath, '.orca', 'sim-evidence', 'flutter.log')))
+      )
+      const scoped = resolveScopedDevices(session)
+      const simTemplate = resolveSimTemplateInfo({
+        allDevices: devices,
+        homeDir: options.homeDir,
+        fileExists: checkFile,
+        readFile: loadFile
+      })
+      const slotPools = readMachineSlotQueue({ homeDir: options.homeDir })
       return {
         status: session.status,
         vmServiceUrl: session.client.url ?? session.vmServiceUrl,
@@ -298,12 +459,18 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
         launchMessage: session.launchMessage,
         launchLogs: session.launchLogs,
         activeDevice: session.activeDevice,
+        worktreeDeviceId: scoped.worktreeDeviceId,
+        simTemplate,
+        slotPools,
         flutterTerminalId: session.flutterTerminalId,
+        canControlFlutter,
+        canHotReload,
+        hasLogSource,
         lastError: session.lastError,
         draft: session.draft,
         annotations: session.annotations,
         targets: session.targets,
-        devices,
+        devices: scoped.devices,
         launchProfiles: session.launchProfiles,
         workflowAvailable: session.workflowAvailable,
         workflowTemplates: session.workflowTemplates,
@@ -542,12 +709,40 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
       }
 
       if (!foundUri) {
+        let workspacePath = session.workspacePath
+        if (!workspacePath && (context?.workspaceId ?? session.workspaceId)) {
+          const targetId = context?.workspaceId ?? session.workspaceId
+          const listed = await orca.host.call('workspace.list').catch(() => null)
+          workspacePath = listed?.workspaces.find((ws) => ws.id === targetId)?.path ?? null
+          if (workspacePath) {
+            session.workspacePath = workspacePath
+          }
+        }
+        foundUri = discoverVmServiceFromSimLog({
+          workspacePath,
+          fileExists: runtimeFileExists ?? existsSync,
+          readFile: runtimeReadFile ?? ((filePath) => readFileSync(filePath, 'utf8')),
+          isProcessAlive
+        })
+        if (foundUri) {
+          const simLogs = readSimLogLines({
+            workspacePath,
+            fileExists: runtimeFileExists ?? existsSync,
+            readFile: runtimeReadFile ?? ((filePath) => readFileSync(filePath, 'utf8'))
+          })
+          if (simLogs.length > 0) {
+            session.launchLogs = simLogs
+          }
+        }
+      }
+
+      if (!foundUri) {
         if (session.vmServiceUrl) {
           return connectToUrl(session, session.vmServiceUrl)
         }
         session.status = 'disconnected'
         session.lastError =
-          'No running `flutter run` found in worktree terminals. Click Launch above or paste a VM Service URL manually.'
+          'No running `flutter run` found in worktree terminals or .orca/sim-evidence/flutter.log. Click Launch above or paste a VM Service URL manually.'
         await syncStatusBar(session)
         postSnapshot(session)
         return buildSnapshot(session)
@@ -651,36 +846,65 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
         await refreshDevicesList()
       }
 
-      const device = pickLaunchDevice(devices, platform, deviceId)
-      if (!device) {
-        session.lastError =
-          platform === 'ios'
-            ? 'No available iOS Simulator found'
-            : 'No available Android Emulator or device found'
-        postSnapshot(session)
-        return buildSnapshot(session)
-      }
-
       const selectedProfile =
         (profileId ? session.launchProfiles.find((item) => item.id === profileId) : undefined) ??
         session.launchProfiles[0] ??
         DEFAULT_LAUNCH_PROFILE
 
+      const useIsolatedIos =
+        platform === 'ios' &&
+        Boolean(session.workspacePath) &&
+        (!deviceId || deviceId === WORKTREE_ISOLATED_DEVICE_ID)
+
+      let device: FlutterDevice | null = null
+      if (!useIsolatedIos) {
+        const scoped = resolveScopedDevices(session)
+        device = pickLaunchDevice(scoped.devices, platform, deviceId)
+        if (!device) {
+          session.lastError =
+            platform === 'ios'
+              ? 'No available iOS Simulator found'
+              : 'No available Android Emulator or device found'
+          postSnapshot(session)
+          return buildSnapshot(session)
+        }
+      }
+
       session.launching = true
       session.lastError = null
       session.launchLogs = []
       session.activeDevice = device
-      session.launchMessage =
-        device.state === 'booted' ? `Attaching ${device.name}…` : `Booting ${device.name}…`
+      session.launchMessage = useIsolatedIos
+        ? `Preparing isolated simulator ${worktreeSimulatorName(session.workspacePath!)}…`
+        : device!.state === 'booted'
+          ? `Attaching ${device!.name}…`
+          : `Booting ${device!.name}…`
       await syncStatusBar(session)
       postSnapshot(session)
 
       try {
-        const targetDeviceId = await prepareDeviceForLaunch(device, runCommand, session.workspacePath)
+        if (useIsolatedIos) {
+          device = await ensureWorktreeIosSimulator({
+            workspacePath: session.workspacePath!,
+            projectPath: session.projectPath,
+            run: runCommand,
+            fileExists: runtimeFileExists,
+            readFile: runtimeReadFile,
+            writeFile: options.writeFile,
+            mkdir: options.mkdir
+          })
+          if (myLaunchSeq !== session.launchSeq) return buildSnapshot(session)
+          session.activeDevice = device
+          session.launchMessage =
+            device.state === 'booted' ? `Attaching ${device.name}…` : `Booting ${device.name}…`
+          postSnapshot(session)
+        }
+
+        const targetDeviceId = await prepareDeviceForLaunch(device!, runCommand, session.workspacePath)
         if (myLaunchSeq !== session.launchSeq) return buildSnapshot(session)
 
         const resolvedDevice: FlutterDevice = {
-          ...device,
+          ...device!,
           id: targetDeviceId,
           state: 'booted'
         }
@@ -774,24 +998,88 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
 
     orca.panels.handle('annotator.flutterControl', async ({ action }) => {
       const session = await resolveActiveSession()
-      if (!session.flutterTerminalId) {
-        session.lastError = '`flutter run` terminal was not found'
+      session.lastError = null
+      if (session.flutterTerminalId) {
+        const key = action === 'reload' ? 'r' : action === 'restart' ? 'R' : 'q'
+        await orca.host
+          .call('terminal.sendText', { terminalId: session.flutterTerminalId, text: key, enter: false })
+          .catch(() => undefined)
+        if (action === 'stop') {
+          cancelLaunchPoll(session)
+          session.launching = false
+          session.launchMessage = null
+          session.client.disconnect(false)
+          session.status = 'disconnected'
+          session.flutterTerminalId = null
+          await syncStatusBar(session)
+        }
         postSnapshot(session)
         return buildSnapshot(session)
       }
-      const key = action === 'reload' ? 'r' : action === 'restart' ? 'R' : 'q'
-      await orca.host
-        .call('terminal.sendText', { terminalId: session.flutterTerminalId, text: key, enter: false })
-        .catch(() => undefined)
-      if (action === 'stop') {
-        cancelLaunchPoll(session)
-        session.launching = false
-        session.launchMessage = null
-        session.client.disconnect(false)
-        session.status = 'disconnected'
-        session.flutterTerminalId = null
-        await syncStatusBar(session)
+
+      const checkFile = runtimeFileExists ?? existsSync
+      const loadFile = runtimeReadFile ?? ((filePath: string) => readFileSync(filePath, 'utf8'))
+      const targets = resolveSimControlTargets({
+        workspacePath: session.workspacePath,
+        fileExists: checkFile,
+        readFile: loadFile,
+        isProcessAlive
+      })
+
+      if (action === 'reload') {
+        if (targets.signalPid && sendSignal(targets.signalPid, 'SIGUSR1')) {
+          postSnapshot(session)
+          return buildSnapshot(session)
+        }
+        if (session.client.isConnected) {
+          try {
+            await session.client.hotReload()
+            postSnapshot(session)
+            return buildSnapshot(session)
+          } catch (error) {
+            session.lastError = error instanceof Error ? error.message : String(error)
+            postSnapshot(session)
+            return buildSnapshot(session)
+          }
+        }
+        if (targets.appPid && sendSignal(targets.appPid, 'SIGUSR1')) {
+          postSnapshot(session)
+          return buildSnapshot(session)
+        }
+        session.lastError = 'No controllable `flutter run` process or VM Service connection was found'
+        postSnapshot(session)
+        return buildSnapshot(session)
       }
+
+      if (action === 'restart') {
+        const targetPid = targets.signalPid ?? targets.appPid
+        if (targetPid && sendSignal(targetPid, 'SIGUSR2')) {
+          postSnapshot(session)
+          return buildSnapshot(session)
+        }
+        session.lastError = 'Hot Restart requires a Flutter terminal or `flutter run --pid-file`'
+        postSnapshot(session)
+        return buildSnapshot(session)
+      }
+
+      // action === 'stop'
+      const pidsToStop = Array.from(
+        new Set([targets.signalPid, targets.appPid].filter((pid): pid is number => Boolean(pid)))
+      )
+      if (pidsToStop.length === 0) {
+        session.lastError = 'No running `flutter run` process was found to stop'
+        postSnapshot(session)
+        return buildSnapshot(session)
+      }
+      for (const pid of pidsToStop) {
+        sendSignal(pid, 'SIGTERM')
+      }
+      cancelLaunchPoll(session)
+      session.launching = false
+      session.launchMessage = null
+      session.client.disconnect(false)
+      session.status = 'disconnected'
+      await syncStatusBar(session)
       postSnapshot(session)
       return buildSnapshot(session)
     })
@@ -801,12 +1089,49 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
       if (!devicesLoaded) {
         await refreshDevicesList()
       }
-      const target = session.activeDevice ?? devices.find((d) => d.state === 'booted') ?? devices[0] ?? null
+      const scoped = resolveScopedDevices(session)
+      const ownedDevice = scoped.worktreeDeviceId
+        ? scoped.devices.find((d) => d.id === scoped.worktreeDeviceId) ?? null
+        : null
+      const target =
+        session.activeDevice ??
+        ownedDevice ??
+        scoped.devices.find((d) => d.state === 'booted') ??
+        scoped.devices[0] ??
+        null
       if (!target) {
         return { opened: false }
       }
       const opened = await openOrcaEmulatorTab(target, runCommand, session.workspacePath)
       return { opened }
+    })
+
+    orca.panels.handle('annotator.simAction', async ({ action }: { action: SimActionKind }) => {
+      const session = await resolveActiveSession()
+      try {
+        await runWorktreeSimAction({
+          action,
+          workspacePath: session.workspacePath,
+          homeDir: options.homeDir,
+          run: runCommand,
+          skipSync: options.syncScripts === false || Boolean(process.env.NODE_TEST_CONTEXT)
+        })
+        session.lastError = null
+        if (action === 'finish' || action === 'deleteClone') {
+          cancelLaunchPoll(session)
+          session.launching = false
+          session.launchMessage = null
+          if (action === 'deleteClone' && session.activeDevice?.id === resolveScopedDevices(session).worktreeDeviceId) {
+            session.activeDevice = null
+          }
+        }
+      } catch (error) {
+        session.lastError = error instanceof Error ? error.message : String(error)
+      }
+      await refreshDevicesList()
+      await syncStatusBar(session)
+      postSnapshot(session)
+      return buildSnapshot(session)
     })
 
     orca.panels.handle('annotator.refreshLogs', async () => {
@@ -817,6 +1142,15 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
           .catch(() => null)
         if (readResult?.lines?.length) {
           session.launchLogs = stripAnsiLines(readResult.lines.join('\n'), 100)
+        }
+      } else {
+        const simLogs = readSimLogLines({
+          workspacePath: session.workspacePath,
+          fileExists: runtimeFileExists ?? existsSync,
+          readFile: runtimeReadFile ?? ((filePath) => readFileSync(filePath, 'utf8'))
+        })
+        if (simLogs.length > 0) {
+          session.launchLogs = simLogs
         }
       }
       postSnapshot(session)
@@ -1159,6 +1493,18 @@ export function createWorkerActivator(options: WorkerRuntimeOptions = {}) {
         ? `Connected to ${snap.vmServiceUrl}`
         : snap.lastError ?? 'Failed to connect to Flutter VM Service'
     })
+
+    const shouldSyncScripts = options.syncScripts ?? !process.env.NODE_TEST_CONTEXT
+    if (shouldSyncScripts) {
+      try {
+        const synced = syncBundledSimScripts({ homeDir: options.homeDir })
+        if (synced.updated.length > 0) {
+          orca.log(`synced simulator scripts (${synced.scriptsDir}): ${synced.updated.join(', ')}`)
+        }
+      } catch (error) {
+        orca.log(`failed to sync simulator scripts: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
 
     void resolveActiveSession().then((session) => syncStatusBar(session)).catch(() => undefined)
   }

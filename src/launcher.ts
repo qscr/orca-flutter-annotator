@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import type { DevicePlatform, FlutterDevice, LaunchProfile } from './protocol'
 
@@ -10,14 +10,15 @@ const execFileAsync = promisify(execFile)
 export type CommandRunner = (
   cmd: string,
   args: string[],
-  options?: { timeoutMs?: number }
+  options?: { timeoutMs?: number; cwd?: string }
 ) => Promise<{ stdout: string; stderr: string }>
 
 export const defaultCommandRunner: CommandRunner = async (cmd, args, options) => {
   const result = await execFileAsync(cmd, args, {
     encoding: 'utf8',
     timeout: options?.timeoutMs ?? 60_000,
-    maxBuffer: 4 * 1024 * 1024
+    maxBuffer: 4 * 1024 * 1024,
+    ...(options?.cwd ? { cwd: options.cwd } : {})
   })
   return { stdout: result.stdout ?? '', stderr: result.stderr ?? '' }
 }
@@ -26,6 +27,87 @@ export const DEFAULT_LAUNCH_PROFILE: LaunchProfile = {
   id: 'default',
   name: 'Default (flutter run)',
   source: 'default'
+}
+
+export const WORKTREE_SIM_PREFIX = 'orca-wt-'
+export const SIM_TEMPLATE_NAME = 'orca-base-template'
+
+export interface WorktreeSimulatorMeta {
+  udid: string
+  name?: string
+  worktree?: string
+  templateUdid?: string | null
+  updatedAt?: string
+}
+
+/** Deterministic simulator name owned by one workspace/worktree (matches worktree-sim.sh). */
+export function worktreeSimulatorName(workspacePath: string): string {
+  const base = basename(workspacePath.replace(/[\\/]+$/, '')) || 'workspace'
+  return `${WORKTREE_SIM_PREFIX}${base}`
+}
+
+/** Reads `<workspace>/.orca/simulator.json` if present and valid. */
+export function readWorktreeSimulatorMeta(
+  workspacePath: string | null,
+  fileExists: (path: string) => boolean = existsSync,
+  readFile: (path: string) => string = (p) => readFileSync(p, 'utf8')
+): WorktreeSimulatorMeta | null {
+  if (!workspacePath) return null
+  const metaPath = join(workspacePath, '.orca', 'simulator.json')
+  if (!fileExists(metaPath)) return null
+  try {
+    const parsed = JSON.parse(readFile(metaPath)) as { udid?: unknown; name?: unknown; worktree?: unknown; templateUdid?: unknown; updatedAt?: unknown }
+    if (typeof parsed?.udid !== 'string' || !parsed.udid.trim()) return null
+    return {
+      udid: parsed.udid.trim(),
+      ...(typeof parsed.name === 'string' && parsed.name.trim() ? { name: parsed.name.trim() } : {}),
+      ...(typeof parsed.worktree === 'string' ? { worktree: parsed.worktree } : {}),
+      ...(typeof parsed.templateUdid === 'string' || parsed.templateUdid === null ? { templateUdid: parsed.templateUdid } : {}),
+      ...(typeof parsed.updatedAt === 'string' ? { updatedAt: parsed.updatedAt } : {})
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Hides the sealed cloning template (`orca-base-template`) and other worktrees' isolated clones
+ * (`orca-wt-*`), while pinning this worktree's own isolated simulator to the top of the iOS list.
+ */
+export function filterDevicesForWorkspace(
+  devices: readonly FlutterDevice[],
+  options: { workspacePath: string | null; ownedUdid?: string | null }
+): { devices: FlutterDevice[]; worktreeDeviceId: string | null } {
+  const ownName = options.workspacePath ? worktreeSimulatorName(options.workspacePath) : null
+  const ownedUdid = options.ownedUdid?.trim() || null
+
+  let ownDevice: FlutterDevice | null = null
+  const filtered: FlutterDevice[] = []
+
+  for (const device of devices) {
+    if (device.platform === 'ios') {
+      if (device.name === SIM_TEMPLATE_NAME) {
+        continue
+      }
+      const isOwned =
+        (ownedUdid !== null && device.id === ownedUdid) ||
+        (ownName !== null && device.name === ownName)
+      if (isOwned) {
+        ownDevice = device
+        continue
+      }
+      if (device.name.startsWith(WORKTREE_SIM_PREFIX)) {
+        // Dedicated clone belonging to a different worktree — never expose it here.
+        continue
+      }
+    }
+    filtered.push(device)
+  }
+
+  if (ownDevice) {
+    return { devices: [ownDevice, ...filtered], worktreeDeviceId: ownDevice.id }
+  }
+  return { devices: filtered, worktreeDeviceId: null }
 }
 
 function resolveOrcaExecutable(fileExists: (path: string) => boolean = existsSync): string {
@@ -810,4 +892,209 @@ export async function prepareDeviceForLaunch(
   const refreshed = await listAvailableDevices(run)
   const bootedAndroid = refreshed.find((d) => d.platform === 'android' && d.state === 'booted')
   return bootedAndroid?.id ?? device.id
+}
+
+interface SimctlDeviceEntry {
+  udid: string
+  name: string
+  state: string
+  isAvailable?: boolean
+}
+
+function parseSimctlDevices(stdout: string): SimctlDeviceEntry[] {
+  const parsed = JSON.parse(stdout) as { devices?: Record<string, SimctlDeviceEntry[]> }
+  const out: SimctlDeviceEntry[] = []
+  for (const list of Object.values(parsed?.devices ?? {})) {
+    if (!Array.isArray(list)) continue
+    for (const entry of list) {
+      if (entry.isAvailable === false) continue
+      if (typeof entry.udid !== 'string' || typeof entry.name !== 'string') continue
+      out.push(entry)
+    }
+  }
+  return out
+}
+
+function ensureWorktreeGitExclude(options: {
+  workspacePath: string
+  projectPath?: string | null
+  fileExists: (path: string) => boolean
+  readFile: (path: string) => string
+  writeFile: (path: string, content: string) => void
+  mkdir: (path: string) => void
+}): void {
+  try {
+    const mainRepo =
+      resolveMainRepoPath({
+        workspacePath: options.workspacePath,
+        projectPath: options.projectPath,
+        fileExists: options.fileExists,
+        readFile: options.readFile
+      }) ?? options.workspacePath
+    const excludePath = join(mainRepo, '.git', 'info', 'exclude')
+    if (!options.fileExists(join(mainRepo, '.git'))) return
+    const existing = options.fileExists(excludePath) ? options.readFile(excludePath) : ''
+    const lines = existing.split('\n').map((l) => l.trim())
+    const needed = ['.orca/simulator.json', '.orca/sim-app.pid', '.orca/sim-evidence/']
+    const missing = needed.filter((entry) => !lines.includes(entry))
+    if (missing.length === 0) return
+    options.mkdir(dirname(excludePath))
+    const prefix = existing.length > 0 && !existing.endsWith('\n') ? `${existing}\n` : existing
+    options.writeFile(excludePath, `${prefix}${missing.join('\n')}\n`)
+  } catch {
+    // Non-fatal: exclude is convenience to keep git status clean.
+  }
+}
+
+/**
+ * Ensures this workspace/worktree has its own isolated iOS Simulator (`orca-wt-<name>`),
+ * cloning from `orca-base-template` when available and persisting ownership in `.orca/simulator.json`.
+ */
+export async function ensureWorktreeIosSimulator(options: {
+  workspacePath: string
+  projectPath?: string | null
+  homeDir?: string
+  run?: CommandRunner
+  fileExists?: (path: string) => boolean
+  readFile?: (path: string) => string
+  writeFile?: (path: string, content: string) => void
+  mkdir?: (path: string) => void
+}): Promise<FlutterDevice> {
+  const run = options.run ?? defaultCommandRunner
+  const checkExists = options.fileExists ?? existsSync
+  const readText = options.readFile ?? ((p: string) => readFileSync(p, 'utf8'))
+  const writeText = options.writeFile ?? ((p: string, content: string) => writeFileSync(p, content, 'utf8'))
+  const makeDir = options.mkdir ?? ((p: string) => mkdirSync(p, { recursive: true }))
+  const home = options.homeDir ?? homedir()
+
+  const simName = worktreeSimulatorName(options.workspacePath)
+  const simListRaw = await run('xcrun', ['simctl', 'list', 'devices', '-j'], { timeoutMs: 15_000 })
+  const allSims = parseSimctlDevices(simListRaw.stdout)
+
+  const existingMeta = readWorktreeSimulatorMeta(options.workspacePath, checkExists, readText)
+  let resolved: SimctlDeviceEntry | null = null
+  let templateUdid: string | null = existingMeta?.templateUdid ?? null
+
+  if (existingMeta?.udid) {
+    resolved = allSims.find((d) => d.udid === existingMeta.udid) ?? null
+  }
+  if (!resolved) {
+    resolved = allSims.find((d) => d.name === simName) ?? null
+  }
+
+  if (!resolved) {
+    // Prefer cloning the sealed reference template (`orca-base-template`).
+    let savedTemplateUdid: string | null = null
+    const templateMetaPath = join(home, 'orca-plugins', 'workflow-view', 'sim-template.json')
+    if (checkExists(templateMetaPath)) {
+      try {
+        const parsed = JSON.parse(readText(templateMetaPath)) as { udid?: unknown }
+        if (typeof parsed?.udid === 'string' && parsed.udid.trim()) {
+          savedTemplateUdid = parsed.udid.trim()
+        }
+      } catch {
+        // Fall back to name lookup below.
+      }
+    }
+
+    const templateDevice =
+      (savedTemplateUdid ? allSims.find((d) => d.udid === savedTemplateUdid) : undefined) ??
+      allSims.find((d) => d.name === SIM_TEMPLATE_NAME) ??
+      null
+
+    let newUdid: string
+    if (templateDevice) {
+      if (templateDevice.state !== 'Shutdown') {
+        throw new Error(
+          `Reference simulator "${SIM_TEMPLATE_NAME}" is currently ${templateDevice.state}. Seal it first (worktree-sim.sh template-seal) before cloning.`
+        )
+      }
+      templateUdid = templateDevice.udid
+      const cloned = await run('xcrun', ['simctl', 'clone', templateDevice.udid, simName], {
+        timeoutMs: 60_000
+      })
+      newUdid = cloned.stdout.trim()
+    } else {
+      // No template exists on this machine — create a clean modern iPhone simulator.
+      const runtimesRaw = await run('xcrun', ['simctl', 'list', 'runtimes', 'available', '-j'], {
+        timeoutMs: 15_000
+      }).catch(() => ({ stdout: '{"runtimes":[]}', stderr: '' }))
+      let runtimeId = 'com.apple.CoreSimulator.SimRuntime.iOS-27-2'
+      try {
+        const parsed = JSON.parse(runtimesRaw.stdout) as {
+          runtimes?: Array<{ identifier?: string; isAvailable?: boolean; platform?: string }>
+        }
+        const iosRuntime = (parsed.runtimes ?? [])
+          .filter((r) => r.isAvailable !== false && typeof r.identifier === 'string' && /iOS/i.test(r.identifier))
+          .pop()
+        if (iosRuntime?.identifier) runtimeId = iosRuntime.identifier
+      } catch {
+        // Use fallback runtime identifier.
+      }
+
+      const typesRaw = await run('xcrun', ['simctl', 'list', 'devicetypes', '-j'], {
+        timeoutMs: 15_000
+      }).catch(() => ({ stdout: '{"devicetypes":[]}', stderr: '' }))
+      let deviceTypeId = 'com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro'
+      try {
+        const parsed = JSON.parse(typesRaw.stdout) as {
+          devicetypes?: Array<{ identifier?: string; name?: string }>
+        }
+        const iphoneType = (parsed.devicetypes ?? []).find(
+          (t) => typeof t.identifier === 'string' && /iPhone.*Pro$/i.test(t.name ?? '')
+        ) ?? (parsed.devicetypes ?? []).find(
+          (t) => typeof t.identifier === 'string' && /iPhone/i.test(t.name ?? '')
+        )
+        if (iphoneType?.identifier) deviceTypeId = iphoneType.identifier
+      } catch {
+        // Use fallback device type identifier.
+      }
+
+      const created = await run('xcrun', ['simctl', 'create', simName, deviceTypeId, runtimeId], {
+        timeoutMs: 60_000
+      })
+      newUdid = created.stdout.trim()
+    }
+
+    if (!newUdid) {
+      throw new Error(`Failed to provision isolated iOS Simulator "${simName}"`)
+    }
+    resolved = { udid: newUdid, name: simName, state: 'Shutdown', isAvailable: true }
+  }
+
+  const metaPath = join(options.workspacePath, '.orca', 'simulator.json')
+  try {
+    makeDir(dirname(metaPath))
+    writeText(
+      metaPath,
+      `${JSON.stringify(
+        {
+          udid: resolved.udid,
+          name: resolved.name,
+          worktree: options.workspacePath,
+          templateUdid,
+          updatedAt: new Date().toISOString()
+        },
+        null,
+        2
+      )}\n`
+    )
+    ensureWorktreeGitExclude({
+      workspacePath: options.workspacePath,
+      projectPath: options.projectPath,
+      fileExists: checkExists,
+      readFile: readText,
+      writeFile: writeText,
+      mkdir: makeDir
+    })
+  } catch {
+    // Non-fatal if metadata write fails (e.g. read-only test stub).
+  }
+
+  return {
+    id: resolved.udid,
+    name: resolved.name,
+    platform: 'ios',
+    state: resolved.state === 'Booted' ? 'booted' : 'shutdown'
+  }
 }
